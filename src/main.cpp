@@ -7,6 +7,7 @@
 #include <commctrl.h>
 #include <commdlg.h>
 #include <dwmapi.h>
+#include <shellapi.h>
 #include <shobjidl.h>
 #include <uxtheme.h>
 
@@ -56,6 +57,7 @@ constexpr COLORREF kTextSubtle = RGB(188, 200, 222);
 enum ControlId {
     ID_TITLE = 100,
     ID_SUBTITLE,
+    ID_SUPPORT_BTN,
     ID_CARD1_TITLE,
     ID_PATH_LABEL,
     ID_CHOOSE_FILE_BTN,
@@ -219,6 +221,7 @@ private:
 
     HWND lbl_title_ = nullptr;
     HWND lbl_subtitle_ = nullptr;
+    HWND btn_support_ = nullptr;
     HWND lbl_card1_ = nullptr;
     HWND lbl_path_ = nullptr;
     HWND btn_choose_ = nullptr;
@@ -347,6 +350,7 @@ private:
 
         lbl_title_ = make_label(ID_TITLE, L"CLIPFORGE", font_title_);
         lbl_subtitle_ = make_label(ID_SUBTITLE, L"Поиск моментов и экспорт клипов для YouTube и Shorts", font_hint_);
+        btn_support_ = make_button(ID_SUPPORT_BTN, L"♥ Поддержать разработчика");
 
         lbl_card1_ = make_label(ID_CARD1_TITLE, L"1  Источник видео", font_section_);
         lbl_path_ = make_label(ID_PATH_LABEL, L"Файл не выбран", font_body_, SS_PATHELLIPSIS);
@@ -426,8 +430,10 @@ private:
 
         MoveWindow(lbl_title_, m, y, sx(180), sx(32), TRUE);
         badge_rc_ = {m + sx(188), y + sx(6), m + sx(268), y + sx(28)};
+        int sup_w = sx(210);
+        MoveWindow(btn_support_, w - m - sup_w, y + sx(4), sup_w, sx(32), TRUE);
         y += sx(34);
-        MoveWindow(lbl_subtitle_, m, y, cw, sx(18), TRUE);
+        MoveWindow(lbl_subtitle_, m, y, cw - sup_w - sx(12), sx(18), TRUE);
         y += sx(28);
 
         // Card 1: Source
@@ -852,6 +858,176 @@ private:
         }
     }
 
+    void copy_to_clipboard(const std::wstring& text) {
+        if (!OpenClipboard(hwnd_)) return;
+        EmptyClipboard();
+        size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+        HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if (hMem) {
+            void* ptr = GlobalLock(hMem);
+            if (ptr) {
+                memcpy(ptr, text.c_str(), bytes);
+                GlobalUnlock(hMem);
+                SetClipboardData(CF_UNICODETEXT, hMem);
+            }
+        }
+        CloseClipboard();
+    }
+
+    void open_support_dialog() {
+        static const wchar_t* kSupportClass = L"ClipForgeSupportWnd";
+        static bool registered = false;
+        struct SupportState {
+            ClipForgeWindow* owner;
+            HBRUSH br_bg;
+            HBRUSH br_card;
+        };
+
+        auto support_proc = [](HWND swnd, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
+            auto* st = reinterpret_cast<SupportState*>(GetWindowLongPtrW(swnd, GWLP_USERDATA));
+            switch (msg) {
+                case WM_NCCREATE: {
+                    auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+                    st = static_cast<SupportState*>(cs->lpCreateParams);
+                    SetWindowLongPtrW(swnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+                    return TRUE;
+                }
+                case WM_ERASEBKGND: {
+                    HDC hdc = reinterpret_cast<HDC>(wp);
+                    RECT rc{};
+                    GetClientRect(swnd, &rc);
+                    FillRect(hdc, &rc, st->br_bg);
+                    return 1;
+                }
+                case WM_CTLCOLORSTATIC: {
+                    HDC hdc = reinterpret_cast<HDC>(wp);
+                    SetBkMode(hdc, TRANSPARENT);
+                    SetTextColor(hdc, kTextPrimary);
+                    return reinterpret_cast<LRESULT>(st->br_bg);
+                }
+                case WM_DRAWITEM: {
+                    auto* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
+                    HDC hdc = dis->hDC;
+                    RECT rc = dis->rcItem;
+                    bool accent = (dis->CtlID == 3001);
+                    COLORREF bg = accent ? kAccent : kSecBtn;
+                    if (dis->itemState & ODS_SELECTED) bg = accent ? kAccentHover : kSecBtnHover;
+                    FillRect(hdc, &rc, st->br_bg);
+                    HBRUSH br = CreateSolidBrush(bg);
+                    HPEN pen = CreatePen(PS_SOLID, 1, accent ? bg : kBorderBtn);
+                    HGDIOBJ ob = SelectObject(hdc, br);
+                    HGDIOBJ op = SelectObject(hdc, pen);
+                    RoundRect(hdc, rc.left, rc.top, rc.right - 1, rc.bottom - 1, 7, 7);
+                    SelectObject(hdc, ob);
+                    SelectObject(hdc, op);
+                    DeleteObject(br);
+                    DeleteObject(pen);
+                    wchar_t buf[128]{};
+                    GetWindowTextW(dis->hwndItem, buf, 128);
+                    SetBkMode(hdc, TRANSPARENT);
+                    SetTextColor(hdc, kTextWhite);
+                    HGDIOBJ of = SelectObject(hdc, st->owner->font_body_bold_);
+                    DrawTextW(hdc, buf, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    SelectObject(hdc, of);
+                    return TRUE;
+                }
+                case WM_COMMAND: {
+                    int id = LOWORD(wp);
+                    if (HIWORD(wp) == BN_CLICKED) {
+                        if (id == 3001) {
+                            ShellExecuteW(swnd, L"open", L"https://github.com/rafil050/ClipForge",
+                                          nullptr, nullptr, SW_SHOWNORMAL);
+                        } else if (id == 3002) {
+                            st->owner->copy_to_clipboard(L"https://github.com/rafil050/ClipForge");
+                            MessageBoxW(swnd, L"Ссылка на репозиторий скопирована в буфер обмена!",
+                                        L"ClipForge", MB_ICONINFORMATION | MB_OK);
+                        } else if (id == 3003) {
+                            ShellExecuteW(swnd, L"open", L"https://github.com/rafil050",
+                                          nullptr, nullptr, SW_SHOWNORMAL);
+                        } else if (id == 3004) {
+                            DestroyWindow(swnd);
+                        }
+                    }
+                    return 0;
+                }
+                case WM_DESTROY:
+                    if (st) {
+                        DeleteObject(st->br_bg);
+                        DeleteObject(st->br_card);
+                        delete st;
+                        SetWindowLongPtrW(swnd, GWLP_USERDATA, 0);
+                    }
+                    return 0;
+            }
+            return DefWindowProcW(swnd, msg, wp, lp);
+        };
+
+        if (!registered) {
+            WNDCLASSEXW wc{};
+            wc.cbSize = sizeof(wc);
+            wc.lpfnWndProc = +support_proc;
+            wc.hInstance = hinst_;
+            wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+            wc.hIcon = static_cast<HICON>(LoadImageW(
+                hinst_, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+                GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
+            wc.lpszClassName = kSupportClass;
+            RegisterClassExW(&wc);
+            registered = true;
+        }
+
+        auto* st = new SupportState{this, CreateSolidBrush(kBgMain), CreateSolidBrush(kBgCard)};
+        int w = sx(460), h = sx(300);
+        RECT prc{};
+        GetWindowRect(hwnd_, &prc);
+        int x = prc.left + (prc.right - prc.left - w) / 2;
+        int y = prc.top + (prc.bottom - prc.top - h) / 2;
+
+        HWND swnd = CreateWindowExW(
+            0, kSupportClass, L"Поддержать разработчика — ClipForge",
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+            x, y, w, h, hwnd_, nullptr, hinst_, st);
+        if (!swnd) {
+            delete st;
+            return;
+        }
+
+        BOOL dark = TRUE;
+        if (FAILED(DwmSetWindowAttribute(swnd, 20, &dark, sizeof(dark)))) {
+            DwmSetWindowAttribute(swnd, 19, &dark, sizeof(dark));
+        }
+
+        HWND t = CreateWindowExW(0, L"STATIC", L"♥ Поддержать разработчика",
+                                 WS_CHILD | WS_VISIBLE | SS_LEFT,
+                                 sx(22), sx(20), w - sx(44), sx(26), swnd, nullptr, hinst_, nullptr);
+        SendMessageW(t, WM_SETFONT, reinterpret_cast<WPARAM>(font_section_), TRUE);
+
+        HWND desc = CreateWindowExW(
+            0, L"STATIC",
+            L"ClipForge — бесплатный проект с открытым исходным кодом (@rafil050).\n\n"
+            L"Если программа помогает вам делать нарезки быстрее, вы можете\n"
+            L"поставить ★ звезду на GitHub или поделиться проектом с друзьями:",
+            WS_CHILD | WS_VISIBLE | SS_LEFT,
+            sx(22), sx(54), w - sx(44), sx(74), swnd, nullptr, hinst_, nullptr);
+        SendMessageW(desc, WM_SETFONT, reinterpret_cast<WPARAM>(font_body_), TRUE);
+
+        auto add_sbtn = [&](int id, const wchar_t* txt, int bx, int by, int bw, int bh) {
+            HWND b = CreateWindowExW(0, L"BUTTON", txt,
+                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                                     bx, by, bw, bh, swnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+                                     hinst_, nullptr);
+            SendMessageW(b, WM_SETFONT, reinterpret_cast<WPARAM>(font_body_bold_), TRUE);
+        };
+
+        add_sbtn(3001, L"★ Поставить звезду на GitHub", sx(22), sx(138), w - sx(58), sx(34));
+        add_sbtn(3002, L"Скопировать ссылку на проект", sx(22), sx(180), sx(215), sx(32));
+        add_sbtn(3003, L"Профиль @rafil050", sx(245), sx(180), w - sx(281), sx(32));
+        add_sbtn(3004, L"Закрыть", w - sx(130), sx(224), sx(94), sx(32));
+
+        ShowWindow(swnd, SW_SHOW);
+        UpdateWindow(swnd);
+    }
+
     void export_selected() {
         if (busy_) return;
         auto indices = selected_indices();
@@ -1029,7 +1205,8 @@ private:
             fg = disabled ? kTextHint : kTextPrimary;
         }
 
-        bool on_card = (id != ID_ANALYZE_BTN && id != ID_MODE_BTN && id != ID_LEN_BTN && id != ID_SENS_BTN);
+        bool on_card = (id != ID_ANALYZE_BTN && id != ID_MODE_BTN && id != ID_LEN_BTN &&
+                        id != ID_SENS_BTN && id != ID_SUPPORT_BTN);
         FillRect(hdc, &rc, on_card ? br_card_ : br_main_);
 
         HBRUSH btn_br = CreateSolidBrush(bg);
@@ -1244,6 +1421,9 @@ private:
                         case ID_FOLDER_BTN: choose_output_folder(); break;
                         case ID_PUBLISH_BTN:
                             clipforge::open_publish_browser(hwnd_, hinst_, last_exported_);
+                            break;
+                        case ID_SUPPORT_BTN:
+                            open_support_dialog();
                             break;
                         case ID_EXPORT_BTN: export_selected(); break;
                         default: break;
