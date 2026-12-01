@@ -1069,12 +1069,150 @@ std::wstring download_video_from_url(
     throw std::runtime_error("Видео не было сохранено (возможно, превышен лимит 2 ГБ или поток недоступен).");
 }
 
+namespace {
+
+double parse_srt_ts(const std::string& s) {
+    int h = 0, m = 0, sec = 0, ms = 0;
+    if (std::sscanf(s.c_str(), "%d:%d:%d,%d", &h, &m, &sec, &ms) != 4 &&
+        std::sscanf(s.c_str(), "%d:%d:%d.%d", &h, &m, &sec, &ms) != 4) {
+        return -1.0;
+    }
+    return h * 3600.0 + m * 60.0 + sec + ms / 1000.0;
+}
+
+std::string format_srt_ts(double t) {
+    if (t < 0.0) t = 0.0;
+    long long total_ms = static_cast<long long>(std::llround(t * 1000.0));
+    long long ms = total_ms % 1000;
+    long long total_sec = total_ms / 1000;
+    long long sec = total_sec % 60;
+    long long min = (total_sec / 60) % 60;
+    long long hr = total_sec / 3600;
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%02lld:%02lld:%02lld,%03lld", hr, min, sec, ms);
+    return buf;
+}
+
+std::wstring escape_ffmpeg_filter_path(const std::wstring& path) {
+    std::wstring out;
+    out.reserve(path.size() + 8);
+    for (wchar_t ch : path) {
+        if (ch == L'\\') {
+            out.push_back(L'/');
+        } else if (ch == L':' || ch == L'\'') {
+            out.push_back(L'\\');
+            out.push_back(ch);
+        } else {
+            out.push_back(ch);
+        }
+    }
+    return out;
+}
+
+std::wstring build_subtitle_filter(
+    const SubtitleOptions& sub,
+    bool is_shorts,
+    const std::wstring& effective_path) {
+    int align = 2;
+    int margin_v = is_shorts ? 90 : 38;
+    if (sub.position == SubtitlePosition::Center) {
+        align = 5;
+        margin_v = 0;
+    } else if (sub.position == SubtitlePosition::Top) {
+        align = 8;
+        margin_v = is_shorts ? 90 : 38;
+    }
+    wchar_t style_buf[256];
+    std::swprintf(
+        style_buf, 256,
+        L"FontName=Arial,FontSize=%d,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
+        L"BorderStyle=1,Outline=2,Shadow=1,Alignment=%d,MarginV=%d",
+        sub.font_size, align, margin_v);
+    return L"subtitles='" + escape_ffmpeg_filter_path(effective_path) +
+           L"':force_style='" + style_buf + L"'";
+}
+
+}  // namespace
+
+std::wstring shift_srt_for_clip(
+    const std::wstring& srt_path,
+    double clip_start,
+    double clip_end,
+    const std::wstring& out_srt_path) {
+    std::ifstream in(fs::path(srt_path), std::ios::binary);
+    if (!in) return srt_path;
+    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+
+    static const std::regex ts_line_re(
+        R"((\d{2}:\d{2}:\d{2}[,\.]\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}[,\.]\d{3})(.*))");
+
+    std::istringstream iss(content);
+    std::string line;
+    struct Cue {
+        double start;
+        double end;
+        std::string tail;
+        std::vector<std::string> text_lines;
+    };
+    std::vector<Cue> all_cues;
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        std::smatch m;
+        if (std::regex_match(line, m, ts_line_re)) {
+            double s = parse_srt_ts(m[1].str());
+            double e = parse_srt_ts(m[2].str());
+            Cue cue{s, e, m[3].str(), {}};
+            while (std::getline(iss, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (line.empty()) break;
+                cue.text_lines.push_back(line);
+            }
+            if (s >= 0.0 && e > s && !cue.text_lines.empty()) {
+                all_cues.push_back(std::move(cue));
+            }
+        }
+    }
+
+    std::vector<Cue> shifted;
+    for (const auto& c : all_cues) {
+        if (c.end > clip_start && c.start < clip_end) {
+            Cue nc = c;
+            nc.start = std::max(0.0, c.start - clip_start);
+            nc.end = std::min(clip_end - clip_start, c.end - clip_start);
+            if (nc.end > nc.start) {
+                shifted.push_back(std::move(nc));
+            }
+        }
+    }
+
+    if (shifted.empty()) {
+        // Likely a clip-relative SRT (00:00..00:22)
+        return srt_path;
+    }
+
+    std::ofstream out(fs::path(out_srt_path), std::ios::binary);
+    if (!out) return srt_path;
+    for (size_t i = 0; i < shifted.size(); ++i) {
+        out << (i + 1) << "\r\n"
+            << format_srt_ts(shifted[i].start) << " --> " << format_srt_ts(shifted[i].end)
+            << shifted[i].tail << "\r\n";
+        for (const auto& tl : shifted[i].text_lines) {
+            out << tl << "\r\n";
+        }
+        out << "\r\n";
+    }
+    out.close();
+    return out_srt_path;
+}
+
 void export_clip(
     const std::wstring& source,
     const Clip& clip,
     const std::wstring& destination,
     ExportMode mode,
-    CancelFlag* cancel) {
+    CancelFlag* cancel,
+    const SubtitleOptions* subtitles) {
     std::wstring ffmpeg = executable(L"ffmpeg");
     if (ffmpeg.empty()) {
         throw std::runtime_error("Не найден ffmpeg. Установите FFmpeg и добавьте его в PATH.");
@@ -1084,6 +1222,22 @@ void export_clip(
     wchar_t dur_buf[64];
     std::swprintf(start_buf, 64, L"%.3f", clip.start);
     std::swprintf(dur_buf, 64, L"%.3f", clip.end - clip.start);
+
+    std::wstring temp_srt_to_clean;
+    std::wstring sub_filter;
+    if (subtitles && !subtitles->path.empty() && mode != ExportMode::FastCopy) {
+        std::wstring eff_sub = subtitles->path;
+        std::wstring ext = to_lower_ascii(fs::path(eff_sub).extension().wstring());
+        if (ext == L".srt") {
+            std::wstring cand = destination + L".tmp.srt";
+            eff_sub = shift_srt_for_clip(eff_sub, clip.start, clip.end, cand);
+            if (eff_sub == cand) {
+                temp_srt_to_clean = cand;
+            }
+        }
+        bool is_shorts = (mode == ExportMode::ShortsCrop || mode == ExportMode::ShortsBlur);
+        sub_filter = build_subtitle_filter(*subtitles, is_shorts, eff_sub);
+    }
 
     std::vector<std::wstring> args = {
         ffmpeg,
@@ -1105,12 +1259,17 @@ void export_clip(
             destination,
         });
     } else if (mode == ExportMode::ShortsBlur) {
-        args.insert(args.end(), {
-            L"-filter_complex",
+        std::wstring fc =
             L"[0:v]split=2[bg][fg];"
             L"[bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=16:2,setsar=1[bg_blur];"
             L"[fg]scale=1080:1920:force_original_aspect_ratio=decrease,setsar=1[fg_s];"
-            L"[bg_blur][fg_s]overlay=(W-w)/2:(H-h)/2[v]",
+            L"[bg_blur][fg_s]overlay=(W-w)/2:(H-h)/2";
+        if (!sub_filter.empty()) {
+            fc += L"," + sub_filter;
+        }
+        fc += L"[v]";
+        args.insert(args.end(), {
+            L"-filter_complex", fc,
             L"-map", L"[v]",
             L"-map", L"0:a?",
             L"-c:v", L"libx264",
@@ -1125,6 +1284,9 @@ void export_clip(
         std::wstring video_filter = (mode == ExportMode::ShortsCrop)
             ? L"scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1"
             : L"scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,setsar=1";
+        if (!sub_filter.empty()) {
+            video_filter += L"," + sub_filter;
+        }
         args.insert(args.end(), {
             L"-map", L"0:v:0",
             L"-map", L"0:a?",
@@ -1140,6 +1302,10 @@ void export_clip(
     }
 
     ProcessResult res = run_process_capture(args, cancel);
+    if (!temp_srt_to_clean.empty()) {
+        std::error_code ec;
+        fs::remove(fs::path(temp_srt_to_clean), ec);
+    }
     if (res.exit_code != 0) {
         std::error_code ec;
         fs::remove(fs::path(destination), ec);

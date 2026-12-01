@@ -41,6 +41,18 @@ enum class ExportMode {
     FastCopy,
 };
 
+enum class SubtitlePosition {
+    Bottom,
+    Center,
+    Top,
+};
+
+struct SubtitleOptions {
+    std::wstring path;
+    SubtitlePosition position = SubtitlePosition::Bottom;
+    int font_size = 22;
+};
+
 struct AudioSample {
     double time = 0.0;
     double rms_db = -100.0;
@@ -112,7 +124,14 @@ void export_clip(
     const Clip& clip,
     const std::wstring& destination,
     ExportMode mode,
-    CancelFlag* cancel = nullptr);
+    CancelFlag* cancel = nullptr,
+    const SubtitleOptions* subtitles = nullptr);
+
+std::wstring shift_srt_for_clip(
+    const std::wstring& srt_path,
+    double clip_start,
+    double clip_end,
+    const std::wstring& out_srt_path);
 
 bool extract_clip_thumbnail(
     const std::wstring& source,

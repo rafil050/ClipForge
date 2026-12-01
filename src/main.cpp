@@ -94,6 +94,12 @@ enum ControlId {
     ID_FOLDER_BTN,
     ID_PUBLISH_BTN,
     ID_EXPORT_BTN,
+    ID_SUB_TITLE,
+    ID_SUB_FILE_BTN,
+    ID_SUB_CLEAR_BTN,
+    ID_SUB_POS_BTN,
+    ID_SUB_SIZE_BTN,
+    ID_SUB_HINT,
 };
 
 struct AppEvent {
@@ -263,6 +269,12 @@ private:
     HWND btn_folder_ = nullptr;
     HWND btn_publish_ = nullptr;
     HWND btn_export_ = nullptr;
+    HWND lbl_sub_title_ = nullptr;
+    HWND btn_sub_file_ = nullptr;
+    HWND btn_sub_clear_ = nullptr;
+    HWND btn_sub_pos_ = nullptr;
+    HWND btn_sub_size_ = nullptr;
+    HWND lbl_sub_hint_ = nullptr;
 
     RECT card1_rc_{};
     RECT card_table_rc_{};
@@ -285,6 +297,9 @@ private:
     int clip_len_idx_ = 1;  // 0:15s, 1:22s, 2:30s, 3:60s
     int sens_idx_ = 1;      // 0:High, 1:Medium, 2:Low
     int max_height_ = 720;
+    std::wstring sub_path_;
+    int sub_pos_idx_ = 0;   // 0:Bottom, 1:Center, 2:Top
+    int sub_size_idx_ = 1;  // 0:16, 1:22, 2:30, 3:38
 
     std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
     std::shared_ptr<clipforge::CancelFlag> cancel_flag_ = std::make_shared<clipforge::CancelFlag>();
@@ -440,6 +455,14 @@ private:
         btn_publish_ = make_button(ID_PUBLISH_BTN, L"Опубликовать…");
         btn_export_ = make_button(ID_EXPORT_BTN, L"Экспортировать выбранные");
 
+        lbl_sub_title_ = make_label(ID_SUB_TITLE, L"Субтитры", font_section_);
+        btn_sub_file_ = make_button(ID_SUB_FILE_BTN, L"+ Файл (.srt / .ass)");
+        btn_sub_clear_ = make_button(ID_SUB_CLEAR_BTN, L"✕");
+        EnableWindow(btn_sub_clear_, FALSE);
+        btn_sub_pos_ = make_button(ID_SUB_POS_BTN, L"Позиция: Низ");
+        btn_sub_size_ = make_button(ID_SUB_SIZE_BTN, L"Размер: Средн.");
+        lbl_sub_hint_ = make_label(ID_SUB_HINT, L"Не выбраны · можно добавить .srt или .ass", font_hint_, SS_PATHELLIPSIS);
+
         RECT rc{};
         GetClientRect(hwnd_, &rc);
         layout(rc.right - rc.left, rc.bottom - rc.top);
@@ -501,7 +524,7 @@ private:
 
         // Bottom cards heights
         int card2_h = sx(54);
-        int card3_h = sx(54);
+        int card3_h = sx(96);
         int bottom_space = card2_h + card3_h + sx(20) + m;
         int table_card_h = std::max(sx(140), h - y - bottom_space);
 
@@ -568,6 +591,21 @@ private:
         MoveWindow(btn_publish_, rx, y3, pub_w, sx(32), TRUE);
         rx -= sx(6) + fld_w;
         MoveWindow(btn_folder_, rx, y3, fld_w, sx(32), TRUE);
+
+        // Card 3 Row 2: Subtitles
+        int y4 = y + sx(52);
+        int x4 = m + pad;
+        MoveWindow(lbl_sub_title_, x4, y4 + sx(5), sx(76), sx(22), TRUE);
+        x4 += sx(80);
+        MoveWindow(btn_sub_file_, x4, y4, sx(160), sx(32), TRUE);
+        x4 += sx(166);
+        MoveWindow(btn_sub_clear_, x4, y4, sx(34), sx(32), TRUE);
+        x4 += sx(42);
+        MoveWindow(btn_sub_pos_, x4, y4, sx(132), sx(32), TRUE);
+        x4 += sx(138);
+        MoveWindow(btn_sub_size_, x4, y4, sx(138), sx(32), TRUE);
+        x4 += sx(146);
+        MoveWindow(lbl_sub_hint_, x4, y4 + sx(6), std::max(sx(80), w - m - pad - x4), sx(20), TRUE);
 
         InvalidateRect(hwnd_, nullptr, TRUE);
     }
@@ -1170,12 +1208,19 @@ private:
         }
         std::wstring source = source_;
         std::wstring folder = output_dir_;
+        clipforge::SubtitleOptions sub_opts{};
+        if (!sub_path_.empty() && exp_mode != clipforge::ExportMode::FastCopy) {
+            sub_opts.path = sub_path_;
+            sub_opts.position = static_cast<clipforge::SubtitlePosition>(sub_pos_idx_);
+            static constexpr int kFontSizes[] = {16, 22, 30, 38};
+            sub_opts.font_size = kFontSizes[sub_size_idx_];
+        }
         auto alive = alive_;
         auto cancel = cancel_flag_;
 
         set_busy(true, L"Экспортирую " + std::to_wstring(selected_clips.size()) + L" клип(ов)…");
 
-        start_worker([this, alive, cancel, selected_clips, exp_mode, tag, source, folder]() {
+        start_worker([this, alive, cancel, selected_clips, exp_mode, tag, source, folder, sub_opts]() {
             std::vector<std::wstring> outputs;
             try {
                 for (size_t i = 0; i < selected_clips.size(); ++i) {
@@ -1198,7 +1243,8 @@ private:
                     std::swprintf(stem_buf, 128, L"ClipForge_%02zu_%ls_%ls",
                                   i + 1, stamp.c_str(), tag);
                     std::wstring dest = clipforge::unique_output_path(folder, stem_buf);
-                    clipforge::export_clip(source, clip, dest, exp_mode, cancel.get());
+                    const clipforge::SubtitleOptions* p_sub = sub_opts.path.empty() ? nullptr : &sub_opts;
+                    clipforge::export_clip(source, clip, dest, exp_mode, cancel.get(), p_sub);
                     outputs.push_back(dest);
                 }
                 if (!alive->load()) return;
@@ -1443,9 +1489,10 @@ private:
                 HWND ctrl = reinterpret_cast<HWND>(lparam);
                 int id = GetDlgCtrlID(ctrl);
                 SetBkMode(hdc, TRANSPARENT);
-                if (id == ID_TITLE || id == ID_CARD1_TITLE || id == ID_CARD2_TITLE || id == ID_CARD3_TITLE) {
+                if (id == ID_TITLE || id == ID_CARD1_TITLE || id == ID_CARD2_TITLE ||
+                    id == ID_CARD3_TITLE || id == ID_SUB_TITLE) {
                     SetTextColor(hdc, kTextWhite);
-                } else if (id == ID_SUBTITLE || id == ID_SOURCE_INFO || id == ID_STATUS_LABEL) {
+                } else if (id == ID_SUBTITLE || id == ID_SOURCE_INFO || id == ID_STATUS_LABEL || id == ID_SUB_HINT) {
                     SetTextColor(hdc, kTextHint);
                 } else if (id == ID_URL_HINT) {
                     SetTextColor(hdc, kTextSubtle);
@@ -1568,6 +1615,56 @@ private:
                         case ID_SUPPORT_BTN:
                             open_support_dialog();
                             break;
+                        case ID_SUB_FILE_BTN: {
+                            wchar_t sub_buf[MAX_PATH * 4]{};
+                            OPENFILENAMEW ofn{};
+                            ofn.lStructSize = sizeof(ofn);
+                            ofn.hwndOwner = hwnd_;
+                            ofn.lpstrFilter = L"Субтитры (*.srt;*.ass;*.vtt)\0*.srt;*.ass;*.vtt\0Все файлы (*.*)\0*.*\0";
+                            ofn.lpstrFile = sub_buf;
+                            ofn.nMaxFile = sizeof(sub_buf) / sizeof(wchar_t);
+                            ofn.lpstrTitle = L"Выберите файл субтитров";
+                            ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+                            if (GetOpenFileNameW(&ofn)) {
+                                sub_path_ = sub_buf;
+                                std::wstring fname = fs::path(sub_path_).filename().wstring();
+                                SetWindowTextW(btn_sub_file_, fname.c_str());
+                                EnableWindow(btn_sub_clear_, TRUE);
+                                InvalidateRect(btn_sub_clear_, nullptr, FALSE);
+                                SetWindowTextW(lbl_sub_hint_, (L"Выбраны: " + fname).c_str());
+                                if (fast_copy_) {
+                                    fast_copy_ = false;
+                                    InvalidateRect(radio_shorts_, nullptr, FALSE);
+                                    InvalidateRect(radio_youtube_, nullptr, FALSE);
+                                    InvalidateRect(btn_blur_, nullptr, FALSE);
+                                    InvalidateRect(btn_fast_, nullptr, FALSE);
+                                }
+                            }
+                            break;
+                        }
+                        case ID_SUB_CLEAR_BTN:
+                            sub_path_.clear();
+                            SetWindowTextW(btn_sub_file_, L"+ Файл (.srt / .ass)");
+                            EnableWindow(btn_sub_clear_, FALSE);
+                            InvalidateRect(btn_sub_clear_, nullptr, FALSE);
+                            SetWindowTextW(lbl_sub_hint_, L"Не выбраны · можно добавить .srt или .ass");
+                            break;
+                        case ID_SUB_POS_BTN: {
+                            sub_pos_idx_ = (sub_pos_idx_ + 1) % 3;
+                            static const wchar_t* kPosLabels[] = {
+                                L"Позиция: Низ", L"Позиция: Центр", L"Позиция: Верх"
+                            };
+                            SetWindowTextW(btn_sub_pos_, kPosLabels[sub_pos_idx_]);
+                            break;
+                        }
+                        case ID_SUB_SIZE_BTN: {
+                            sub_size_idx_ = (sub_size_idx_ + 1) % 4;
+                            static const wchar_t* kSizeLabels[] = {
+                                L"Размер: Мелк.", L"Размер: Средн.", L"Размер: Крупн.", L"Размер: Огромн."
+                            };
+                            SetWindowTextW(btn_sub_size_, kSizeLabels[sub_size_idx_]);
+                            break;
+                        }
                         case ID_EXPORT_BTN: export_selected(); break;
                         default: break;
                     }
