@@ -13,6 +13,6 @@ void open_publish_browser(
     HWND parent_hwnd,
     HINSTANCE hinst,
     const std::vector<std::wstring>& clip_paths,
-    const std::wstring& initial_url = L"https://studio.youtube.com");
+    const std::wstring& initial_url = L"https://www.youtube.com/upload");
 
 }  // namespace clipforge

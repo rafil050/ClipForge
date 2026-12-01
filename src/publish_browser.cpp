@@ -349,78 +349,73 @@ private:
     void try_inject_clip_file(bool allow_open_dialog) {
         if (!webview_ || clips_.empty()) return;
         std::wstring file_path = clips_[clip_index_];
+        auto alive = alive_;
 
-        auto* doc_cb = new ComCallback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler, HRESULT, LPCWSTR>(
-            [this, file_path, allow_open_dialog](HRESULT hr, LPCWSTR json_result) -> HRESULT {
+        // Deep search across Shadow DOMs for input[type='file']
+        static const wchar_t* kFindInputEval = LR"json({
+            "expression": "(() => { const walk = (root) => { if (!root) return null; const direct = root.querySelector && root.querySelector('input[type=\"file\"]'); if (direct) return direct; const all = root.querySelectorAll ? root.querySelectorAll('*') : []; for (const el of all) { if (el.shadowRoot) { const f = walk(el.shadowRoot); if (f) return f; } } return null; }; return walk(document); })()",
+            "returnByValue": false
+        })json";
+
+        auto* eval_cb = new ComCallback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler, HRESULT, LPCWSTR>(
+            [this, alive, file_path, allow_open_dialog](HRESULT hr, LPCWSTR json_result) -> HRESULT {
+                if (!alive->load()) return S_OK;
                 if (FAILED(hr) || !json_result) return S_OK;
                 std::string res = wide_to_utf8(json_result);
                 std::smatch m;
-                static const std::regex root_re(R"xxx("nodeId"\s*:\s*([0-9]+))xxx");
-                if (!std::regex_search(res, m, root_re)) return S_OK;
-                std::string root_id = m[1].str();
-
-                std::wstring query_params = utf8_to_wide(
-                    "{\"nodeId\":" + root_id + ",\"selector\":\"input[type='file']\"}");
-
-                auto* q_cb = new ComCallback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler, HRESULT, LPCWSTR>(
-                    [this, file_path, allow_open_dialog](HRESULT hr2, LPCWSTR q_json) -> HRESULT {
-                        if (FAILED(hr2) || !q_json) return S_OK;
-                        std::string q_str = wide_to_utf8(q_json);
-                        std::smatch qm;
-                        static const std::regex node_re(R"xxx("nodeId"\s*:\s*([0-9]+))xxx");
-                        int node_id = 0;
-                        if (std::regex_search(q_str, qm, node_re)) {
-                            node_id = std::stoi(qm[1].str());
-                        }
-
-                        if (node_id == 0) {
-                            if (allow_open_dialog && inject_retries_ < 4) {
-                                ++inject_retries_;
-                                // Try opening upload dialog on YouTube Studio / TikTok
-                                webview_->ExecuteScript(
-                                    LR"js(
-                                    (() => {
-                                      const ytUpload = document.querySelector('#upload-icon, ytcp-button#create-icon, button[aria-label*="Создать"], button[aria-label*="Create"]');
-                                      if (ytUpload) ytUpload.click();
-                                      setTimeout(() => {
-                                        const menuItem = document.querySelector('tp-yt-paper-item#text-item-0, ytcp-text-menu tp-yt-paper-item');
-                                        if (menuItem) menuItem.click();
-                                      }, 200);
-                                    })();
-                                    )js",
-                                    nullptr);
-                                SetTimer(hwnd_, kTimerRetryInject, 700, nullptr);
-                            } else {
-                                MessageBoxW(hwnd_,
-                                            L"На текущей странице не найдено поле загрузки файла.\n"
-                                            L"Откройте форму загрузки (например, нажмите «Создать → Добавить видео» на сайте) и снова нажмите «Загрузить клип на страницу».",
-                                            L"ClipForge", MB_ICONINFORMATION | MB_OK);
-                            }
-                            return S_OK;
-                        }
-
-                        std::string files_json = "{\"nodeId\":" + std::to_string(node_id) +
-                                                 ",\"files\":[" + json_escape_utf8(wide_to_utf8(file_path)) + "]}";
-                        std::wstring wparams = utf8_to_wide(files_json);
-                        auto* set_cb = new ComCallback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler, HRESULT, LPCWSTR>(
-                            [this](HRESULT hr3, LPCWSTR) -> HRESULT {
-                                if (FAILED(hr3)) {
-                                    MessageBoxW(hwnd_, L"Не удалось передать файл на страницу.",
-                                                L"ClipForge", MB_ICONWARNING | MB_OK);
+                static const std::regex obj_re(R"xxx("objectId"\s*:\s*"([^"]+)")xxx");
+                if (!std::regex_search(res, m, obj_re)) {
+                    if (allow_open_dialog && inject_retries_ < 4) {
+                        ++inject_retries_;
+                        webview_->ExecuteScript(
+                            LR"js(
+                            (() => {
+                              const walkClick = (root, sel) => {
+                                if (!root) return false;
+                                const el = root.querySelector && root.querySelector(sel);
+                                if (el) { el.click(); return true; }
+                                for (const c of (root.querySelectorAll ? root.querySelectorAll('*') : [])) {
+                                  if (c.shadowRoot && walkClick(c.shadowRoot, sel)) return true;
                                 }
-                                return S_OK;
-                            });
-                        webview_->CallDevToolsProtocolMethod(L"DOM.setFileInputFiles", wparams.c_str(), set_cb);
-                        set_cb->Release();
+                                return false;
+                              };
+                              walkClick(document, '#upload-icon, ytcp-button#create-icon, button[aria-label*="Создать"], button[aria-label*="Create"]');
+                              setTimeout(() => {
+                                walkClick(document, 'tp-yt-paper-item#text-item-0, ytcp-text-menu tp-yt-paper-item');
+                              }, 250);
+                            })();
+                            )js",
+                            nullptr);
+                        SetTimer(hwnd_, kTimerRetryInject, 750, nullptr);
+                    } else {
+                        MessageBoxW(hwnd_,
+                                    L"На текущей странице не найдено поле загрузки файла.\n"
+                                    L"Откройте окно загрузки видео (нажмите «Создать → Добавить видео» на сайте) и снова нажмите «Загрузить клип на страницу».",
+                                    L"ClipForge", MB_ICONINFORMATION | MB_OK);
+                    }
+                    return S_OK;
+                }
+
+                std::string object_id = m[1].str();
+                std::string files_json = "{\"objectId\":" + json_escape_utf8(object_id) +
+                                         ",\"files\":[" + json_escape_utf8(wide_to_utf8(file_path)) + "]}";
+                std::wstring wparams = utf8_to_wide(files_json);
+                auto* set_cb = new ComCallback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler, HRESULT, LPCWSTR>(
+                    [this, alive](HRESULT hr3, LPCWSTR) -> HRESULT {
+                        if (!alive->load()) return S_OK;
+                        if (FAILED(hr3)) {
+                            MessageBoxW(hwnd_, L"Не удалось передать файл на страницу.",
+                                        L"ClipForge", MB_ICONWARNING | MB_OK);
+                        }
                         return S_OK;
                     });
-                webview_->CallDevToolsProtocolMethod(L"DOM.querySelector", query_params.c_str(), q_cb);
-                q_cb->Release();
+                webview_->CallDevToolsProtocolMethod(L"DOM.setFileInputFiles", wparams.c_str(), set_cb);
+                set_cb->Release();
                 return S_OK;
             });
 
-        webview_->CallDevToolsProtocolMethod(L"DOM.getDocument", L"{\"depth\":-1,\"pierce\":true}", doc_cb);
-        doc_cb->Release();
+        webview_->CallDevToolsProtocolMethod(L"Runtime.evaluate", kFindInputEval, eval_cb);
+        eval_cb->Release();
     }
 
     void draw_btn(const DRAWITEMSTRUCT* dis) {
@@ -504,7 +499,7 @@ private:
                 if (HIWORD(wparam) == BN_CLICKED) {
                     switch (id) {
                         case ID_BTN_YOUTUBE:
-                            if (webview_) webview_->Navigate(L"https://studio.youtube.com");
+                            if (webview_) webview_->Navigate(L"https://www.youtube.com/upload");
                             break;
                         case ID_BTN_TIKTOK:
                             if (webview_) webview_->Navigate(L"https://www.tiktok.com/tiktokstudio/upload");

@@ -1321,10 +1321,7 @@ private:
                     std::wstring msg = L"Сохранено:\n" + names +
                                        L"\n\nОткрыть встроенный браузер для публикации?";
                     if (MessageBoxW(hwnd_, msg.c_str(), L"Экспорт завершён", MB_ICONINFORMATION | MB_YESNO) == IDYES) {
-                        std::wstring url = shorts_aspect_
-                            ? L"https://studio.youtube.com"
-                            : L"https://studio.youtube.com";
-                        clipforge::open_publish_browser(hwnd_, hinst_, last_exported_, url);
+                        clipforge::open_publish_browser(hwnd_, hinst_, last_exported_, L"https://www.youtube.com/upload");
                     }
                     break;
                 }
@@ -1610,6 +1607,15 @@ private:
                             break;
                         case ID_FOLDER_BTN: choose_output_folder(); break;
                         case ID_PUBLISH_BTN:
+                            if (last_exported_.empty() && !selected_indices().empty()) {
+                                if (MessageBoxW(hwnd_,
+                                                L"Выбранные фрагменты ещё не экспортированы в MP4.\n"
+                                                L"Сначала экспортировать их, чтобы они сразу появились в браузере?",
+                                                L"Публикация", MB_ICONQUESTION | MB_YESNO) == IDYES) {
+                                    export_selected();
+                                    break;
+                                }
+                            }
                             clipforge::open_publish_browser(hwnd_, hinst_, last_exported_);
                             break;
                         case ID_SUPPORT_BTN:
