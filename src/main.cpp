@@ -814,7 +814,8 @@ private:
         std::swprintf(start_buf, 64, L"%.3f", clip.start);
         std::swprintf(dur_buf, 64, L"%.3f", clip.end - clip.start);
 
-        std::wstring cmd = L"\"" + player + L"\" -hide_banner -loglevel error -ss " +
+        std::wstring cmd = L"\"" + player + L"\" -hide_banner -loglevel error -autoexit "
+                           L"-window_title \"ClipForge — Предпросмотр\" -ss " +
                            start_buf + L" -t " + dur_buf + L" -i \"" + source_ + L"\"";
         STARTUPINFOW si{};
         si.cb = sizeof(si);
@@ -823,6 +824,9 @@ private:
                            CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
             CloseHandle(pi.hProcess);
             CloseHandle(pi.hThread);
+        } else {
+            MessageBoxW(hwnd_, L"Не удалось запустить ffplay для предпросмотра.",
+                        L"Ошибка предпросмотра", MB_ICONERROR | MB_OK);
         }
     }
 
