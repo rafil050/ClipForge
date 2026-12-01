@@ -1149,4 +1149,40 @@ void export_clip(
     }
 }
 
+bool extract_clip_thumbnail(
+    const std::wstring& source,
+    double timestamp,
+    const std::wstring& out_bmp_path,
+    int width,
+    int height,
+    CancelFlag* cancel) {
+    std::wstring ffmpeg = executable(L"ffmpeg");
+    if (ffmpeg.empty()) return false;
+
+    wchar_t ts_buf[64];
+    std::swprintf(ts_buf, 64, L"%.3f", std::max(0.0, timestamp));
+    wchar_t vf_buf[160];
+    std::swprintf(vf_buf, 160,
+                  L"scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d",
+                  width, height, width, height);
+
+    try {
+        ProcessResult res = run_process_capture({
+            ffmpeg,
+            L"-hide_banner",
+            L"-loglevel", L"error",
+            L"-y",
+            L"-ss", ts_buf,
+            L"-i", source,
+            L"-frames:v", L"1",
+            L"-vf", vf_buf,
+            L"-pix_fmt", L"bgr24",
+            out_bmp_path,
+        }, cancel);
+        return res.exit_code == 0 && fs::exists(fs::path(out_bmp_path));
+    } catch (...) {
+        return false;
+    }
+}
+
 }  // namespace clipforge

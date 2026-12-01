@@ -19,6 +19,7 @@ struct Clip {
     double end = 0.0;
     std::wstring title;
     int score = 0;
+    std::wstring thumb_path;
 };
 
 struct VideoInfo {
@@ -111,6 +112,14 @@ void export_clip(
     const Clip& clip,
     const std::wstring& destination,
     ExportMode mode,
+    CancelFlag* cancel = nullptr);
+
+bool extract_clip_thumbnail(
+    const std::wstring& source,
+    double timestamp,
+    const std::wstring& out_bmp_path,
+    int width = 96,
+    int height = 54,
     CancelFlag* cancel = nullptr);
 
 }  // namespace clipforge

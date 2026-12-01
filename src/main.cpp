@@ -243,6 +243,8 @@ private:
     HWND lbl_status_ = nullptr;
     HWND btn_cancel_ = nullptr;
     HWND list_clips_ = nullptr;
+    HIMAGELIST himl_thumbs_ = nullptr;
+    int thumb_counter_ = 0;
     HWND lbl_card2_ = nullptr;
     HWND lbl_start_ = nullptr;
     HWND edit_start_ = nullptr;
@@ -327,6 +329,7 @@ private:
         if (font_body_) DeleteObject(font_body_);
         if (font_body_bold_) DeleteObject(font_body_bold_);
         if (font_hint_) DeleteObject(font_hint_);
+        if (himl_thumbs_) ImageList_Destroy(himl_thumbs_);
     }
 
     HWND make_label(int id, const wchar_t* text, HFONT font, DWORD extra = 0) {
@@ -399,6 +402,10 @@ private:
         ListView_SetTextBkColor(list_clips_, kBgTable);
         ListView_SetTextColor(list_clips_, kTextPrimary);
         SetWindowTheme(list_clips_, L"DarkMode_Explorer", nullptr);
+        himl_thumbs_ = ImageList_Create(sx(96), sx(54), ILC_COLOR24, 16, 16);
+        if (himl_thumbs_) {
+            ListView_SetImageList(list_clips_, himl_thumbs_, LVSIL_SMALL);
+        }
 
         auto add_col = [&](int idx, const wchar_t* title, int width, int fmt) {
             LVCOLUMNW col{};
@@ -628,15 +635,32 @@ private:
 
     void refresh_table(int selected = -1) {
         ListView_DeleteAllItems(list_clips_);
+        if (himl_thumbs_) {
+            ImageList_RemoveAll(himl_thumbs_);
+        }
+        int thumb_w = sx(96);
+        int thumb_h = sx(54);
         for (int i = 0; i < static_cast<int>(clips_.size()); ++i) {
             const auto& clip = clips_[static_cast<size_t>(i)];
             std::wstring s_start = clipforge::format_time(clip.start);
             std::wstring s_end = clipforge::format_time(clip.end);
             std::wstring s_len = clipforge::format_time(clip.end - clip.start);
 
+            int img_idx = -1;
+            if (himl_thumbs_ && !clip.thumb_path.empty() && fs::exists(fs::path(clip.thumb_path))) {
+                HBITMAP hBmp = static_cast<HBITMAP>(LoadImageW(
+                    nullptr, clip.thumb_path.c_str(), IMAGE_BITMAP,
+                    thumb_w, thumb_h, LR_LOADFROMFILE));
+                if (hBmp) {
+                    img_idx = ImageList_Add(himl_thumbs_, hBmp, nullptr);
+                    DeleteObject(hBmp);
+                }
+            }
+
             LVITEMW item{};
-            item.mask = LVIF_TEXT;
+            item.mask = (img_idx >= 0) ? (LVIF_TEXT | LVIF_IMAGE) : LVIF_TEXT;
             item.iItem = i;
+            item.iImage = img_idx;
             item.pszText = const_cast<wchar_t*>(clip.title.c_str());
             ListView_InsertItem(list_clips_, &item);
             ListView_SetItemText(list_clips_, i, 1, const_cast<wchar_t*>(s_start.c_str()));
@@ -774,6 +798,18 @@ private:
                     count = samples.size();
                     clips = clipforge::make_audio_candidates(samples, info.duration, clip_len, audio_delta);
                 }
+                int thumb_w = sx(96);
+                int thumb_h = sx(54);
+                for (size_t i = 0; i < clips.size(); ++i) {
+                    if (cancel->is_cancelled() || !alive->load()) break;
+                    on_prog(L"Создаю превью: " + std::to_wstring(i + 1) + L" / " + std::to_wstring(clips.size()));
+                    double mid = (clips[i].start + clips[i].end) * 0.5;
+                    std::wstring bmp = (fs::path(temp_dir_) /
+                                        (L"thumb_" + std::to_wstring(++thumb_counter_) + L".bmp")).wstring();
+                    if (clipforge::extract_clip_thumbnail(path, mid, bmp, thumb_w, thumb_h, cancel.get())) {
+                        clips[i].thumb_path = std::move(bmp);
+                    }
+                }
                 if (!alive->load()) return;
                 AppEvent ev{};
                 ev.kind = AppEvent::Kind::Analyzed;
@@ -816,6 +852,11 @@ private:
             int idx = indices[0];
             clips_[static_cast<size_t>(idx)].start = start;
             clips_[static_cast<size_t>(idx)].end = end;
+            std::wstring bmp = (fs::path(temp_dir_) /
+                                (L"thumb_" + std::to_wstring(++thumb_counter_) + L".bmp")).wstring();
+            if (clipforge::extract_clip_thumbnail(source_, (start + end) * 0.5, bmp, sx(96), sx(54))) {
+                clips_[static_cast<size_t>(idx)].thumb_path = std::move(bmp);
+            }
             refresh_table(idx);
         } catch (const std::exception& exc) {
             MessageBoxW(hwnd_, clipforge::utf8_to_wide(exc.what()).c_str(),
@@ -835,7 +876,13 @@ private:
             if (end <= start || end > duration_) {
                 throw std::invalid_argument("Конец должен быть позже начала и не выходить за длительность видео.");
             }
-            clips_.push_back(clipforge::Clip{start, end, L"Фрагмент вручную", 0});
+            clipforge::Clip c{start, end, L"Фрагмент вручную", 0, L""};
+            std::wstring bmp = (fs::path(temp_dir_) /
+                                (L"thumb_" + std::to_wstring(++thumb_counter_) + L".bmp")).wstring();
+            if (clipforge::extract_clip_thumbnail(source_, (start + end) * 0.5, bmp, sx(96), sx(54))) {
+                c.thumb_path = std::move(bmp);
+            }
+            clips_.push_back(std::move(c));
             refresh_table(static_cast<int>(clips_.size()) - 1);
             SetWindowTextW(lbl_status_, L"Фрагмент добавлен.");
         } catch (const std::exception& exc) {
