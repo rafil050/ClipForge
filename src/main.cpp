@@ -284,7 +284,7 @@ private:
     std::vector<clipforge::Clip> clips_;
     bool busy_ = false;
     bool shorts_aspect_ = true;
-    bool blur_shorts_ = false;
+    bool blur_shorts_ = true;
     bool fast_copy_ = false;
     clipforge::DetectMode detect_mode_ = clipforge::DetectMode::Scenes;
     int clip_len_idx_ = 1;  // 0:15s, 1:22s, 2:30s, 3:60s
