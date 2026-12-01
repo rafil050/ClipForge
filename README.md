@@ -81,3 +81,7 @@ build\cpp\test_clipforge.exe
 ## Лицензия
 
 Проект полностью открыт и распространяется под лицензией [MIT](LICENSE).
+
+## Contributors
+
+- **[@rafil050](https://github.com/rafil050)** — автор и разработчик проекта
