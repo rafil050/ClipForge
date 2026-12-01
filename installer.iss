@@ -1,6 +1,6 @@
 [Setup]
 AppName=ClipForge
-AppVersion=2.0.0
+AppVersion=2.0.1
 AppPublisher=ClipForge Open Source
 DefaultDirName={autopf}\ClipForge
 DefaultGroupName=ClipForge

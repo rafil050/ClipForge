@@ -12,7 +12,10 @@
 #include <uxtheme.h>
 
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <queue>
 #include <string>
@@ -62,6 +65,7 @@ enum ControlId {
     ID_PATH_LABEL,
     ID_CHOOSE_FILE_BTN,
     ID_URL_EDIT,
+    ID_QUALITY_BTN,
     ID_URL_BTN,
     ID_URL_HINT,
     ID_ANALYZE_BTN,
@@ -70,6 +74,7 @@ enum ControlId {
     ID_SENS_BTN,
     ID_SOURCE_INFO,
     ID_STATUS_LABEL,
+    ID_CANCEL_BTN,
     ID_LISTVIEW,
     ID_CARD2_TITLE,
     ID_START_LABEL,
@@ -94,6 +99,7 @@ enum ControlId {
 struct AppEvent {
     enum class Kind {
         Error,
+        Progress,
         Downloaded,
         Analyzed,
         Exported,
@@ -226,6 +232,7 @@ private:
     HWND lbl_path_ = nullptr;
     HWND btn_choose_ = nullptr;
     HWND edit_url_ = nullptr;
+    HWND btn_quality_ = nullptr;
     HWND btn_url_ = nullptr;
     HWND lbl_url_hint_ = nullptr;
     HWND btn_analyze_ = nullptr;
@@ -234,6 +241,7 @@ private:
     HWND btn_sens_ = nullptr;
     HWND lbl_source_info_ = nullptr;
     HWND lbl_status_ = nullptr;
+    HWND btn_cancel_ = nullptr;
     HWND list_clips_ = nullptr;
     HWND lbl_card2_ = nullptr;
     HWND lbl_start_ = nullptr;
@@ -274,6 +282,11 @@ private:
     clipforge::DetectMode detect_mode_ = clipforge::DetectMode::Scenes;
     int clip_len_idx_ = 1;  // 0:15s, 1:22s, 2:30s, 3:60s
     int sens_idx_ = 1;      // 0:High, 1:Medium, 2:Low
+    int max_height_ = 720;
+
+    std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
+    std::shared_ptr<clipforge::CancelFlag> cancel_flag_ = std::make_shared<clipforge::CancelFlag>();
+    std::thread worker_thread_;
 
     std::mutex event_mutex_;
     std::queue<AppEvent> event_queue_;
@@ -359,6 +372,7 @@ private:
         SendMessageW(edit_url_, EM_SETCUEBANNER, TRUE,
                      reinterpret_cast<LPARAM>(L"Вставьте ссылку на YouTube, Twitch или прямой видеофайл (http/https)…"));
         SetWindowSubclass(edit_url_, url_edit_subclass, 1, reinterpret_cast<DWORD_PTR>(hwnd_));
+        btn_quality_ = make_button(ID_QUALITY_BTN, L"720p");
         btn_url_ = make_button(ID_URL_BTN, L"Загрузить");
         lbl_url_hint_ = make_label(
             ID_URL_HINT,
@@ -371,6 +385,8 @@ private:
         btn_sens_ = make_button(ID_SENS_BTN, L"Порог: Средн.");
         lbl_source_info_ = make_label(ID_SOURCE_INFO, L"Видео не выбрано", font_hint_);
         lbl_status_ = make_label(ID_STATUS_LABEL, L"Готово", font_hint_, SS_RIGHT);
+        btn_cancel_ = make_button(ID_CANCEL_BTN, L"Отмена");
+        EnableWindow(btn_cancel_, FALSE);
 
         list_clips_ = CreateWindowExW(
             0, WC_LISTVIEWW, L"",
@@ -451,8 +467,10 @@ private:
         MoveWindow(btn_choose_, cx + inner_w - btn_choose_w, cy, btn_choose_w, sx(32), TRUE);
         cy += sx(40);
 
-        int btn_url_w = sx(120);
-        MoveWindow(edit_url_, cx, cy, inner_w - btn_url_w - sx(10), sx(30), TRUE);
+        int btn_url_w = sx(115);
+        int btn_q_w = sx(68);
+        MoveWindow(edit_url_, cx, cy, inner_w - btn_url_w - btn_q_w - sx(18), sx(30), TRUE);
+        MoveWindow(btn_quality_, cx + inner_w - btn_url_w - btn_q_w - sx(8), cy, btn_q_w, sx(30), TRUE);
         MoveWindow(btn_url_, cx + inner_w - btn_url_w, cy, btn_url_w, sx(30), TRUE);
         cy += sx(36);
 
@@ -460,16 +478,18 @@ private:
         y += card1_h + sx(12);
 
         // Analyze row
-        int btn_an_w = sx(160);
+        int btn_an_w = sx(154);
         int ax = m;
         MoveWindow(btn_analyze_, ax, y, btn_an_w, sx(34), TRUE); ax += btn_an_w + sx(8);
-        MoveWindow(btn_mode_, ax, y + sx(1), sx(122), sx(32), TRUE); ax += sx(128);
-        MoveWindow(btn_len_, ax, y + sx(1), sx(96), sx(32), TRUE); ax += sx(102);
-        MoveWindow(btn_sens_, ax, y + sx(1), sx(114), sx(32), TRUE); ax += sx(124);
-        int status_w = sx(240);
+        MoveWindow(btn_mode_, ax, y + sx(1), sx(116), sx(32), TRUE); ax += sx(122);
+        MoveWindow(btn_len_, ax, y + sx(1), sx(90), sx(32), TRUE); ax += sx(96);
+        MoveWindow(btn_sens_, ax, y + sx(1), sx(108), sx(32), TRUE); ax += sx(116);
+        int cancel_w = sx(74);
+        int status_w = sx(200);
+        MoveWindow(btn_cancel_, w - m - cancel_w, y + sx(1), cancel_w, sx(32), TRUE);
+        MoveWindow(lbl_status_, w - m - cancel_w - status_w - sx(8), y + sx(8), status_w, sx(20), TRUE);
         MoveWindow(lbl_source_info_, ax, y + sx(8),
-                   std::max(sx(100), w - m - status_w - ax - sx(8)), sx(20), TRUE);
-        MoveWindow(lbl_status_, w - m - status_w, y + sx(8), status_w, sx(20), TRUE);
+                   std::max(sx(60), w - m - cancel_w - status_w - ax - sx(14)), sx(20), TRUE);
         y += sx(44);
 
         // Bottom cards heights
@@ -546,6 +566,7 @@ private:
     }
 
     void post_event(AppEvent ev) {
+        if (!alive_->load()) return;
         {
             std::lock_guard<std::mutex> lock(event_mutex_);
             event_queue_.push(std::move(ev));
@@ -553,19 +574,31 @@ private:
         PostMessageW(hwnd_, WM_APP_EVENT, 0, 0);
     }
 
+    void start_worker(std::function<void()> fn) {
+        if (worker_thread_.joinable()) {
+            worker_thread_.join();
+        }
+        cancel_flag_->reset();
+        worker_thread_ = std::thread(std::move(fn));
+    }
+
     void set_busy(bool busy, const std::wstring& status_text) {
         busy_ = busy;
         SetWindowTextW(lbl_status_, status_text.c_str());
         EnableWindow(btn_analyze_, !busy);
         EnableWindow(btn_url_, !busy);
+        EnableWindow(btn_quality_, !busy);
         EnableWindow(btn_export_, !busy);
         EnableWindow(btn_choose_, !busy);
         EnableWindow(btn_folder_, !busy);
+        EnableWindow(btn_cancel_, busy);
         InvalidateRect(btn_analyze_, nullptr, FALSE);
         InvalidateRect(btn_url_, nullptr, FALSE);
+        InvalidateRect(btn_quality_, nullptr, FALSE);
         InvalidateRect(btn_export_, nullptr, FALSE);
         InvalidateRect(btn_choose_, nullptr, FALSE);
         InvalidateRect(btn_folder_, nullptr, FALSE);
+        InvalidateRect(btn_cancel_, nullptr, FALSE);
     }
 
     std::wstring get_window_text(HWND h) const {
@@ -664,22 +697,34 @@ private:
         }
 
         std::wstring tmp_dir = temp_dir_;
+        int max_h = max_height_;
+        auto alive = alive_;
+        auto cancel = cancel_flag_;
         set_busy(true, L"Загружаю видео по ссылке…");
 
-        std::thread([this, url, tmp_dir]() {
+        start_worker([this, alive, cancel, url, tmp_dir, max_h]() {
             try {
-                std::wstring dest = clipforge::download_video_from_url(url, tmp_dir);
+                auto on_prog = [this, alive](const std::wstring& msg) {
+                    if (!alive->load()) return;
+                    AppEvent ev{};
+                    ev.kind = AppEvent::Kind::Progress;
+                    ev.message = msg;
+                    post_event(std::move(ev));
+                };
+                std::wstring dest = clipforge::download_video_from_url(url, tmp_dir, max_h, cancel.get(), on_prog);
+                if (!alive->load()) return;
                 AppEvent ev{};
                 ev.kind = AppEvent::Kind::Downloaded;
                 ev.path = dest;
                 post_event(std::move(ev));
             } catch (const std::exception& exc) {
+                if (!alive->load()) return;
                 AppEvent ev{};
                 ev.kind = AppEvent::Kind::Error;
                 ev.message = clipforge::utf8_to_wide(exc.what());
                 post_event(std::move(ev));
             }
-        }).detach();
+        });
     }
 
     void analyze() {
@@ -702,21 +747,34 @@ private:
                            ? L"Проверяю видео и ищу смены сцен…"
                            : L"Анализирую громкость звука…");
         std::wstring path = source_;
+        auto alive = alive_;
+        auto cancel = cancel_flag_;
 
-        std::thread([this, path, mode, clip_len, scene_thresh, audio_delta]() {
+        start_worker([this, alive, cancel, path, mode, clip_len, scene_thresh, audio_delta]() {
             try {
+                auto on_prog = [this, alive](const std::wstring& msg) {
+                    if (!alive->load()) return;
+                    AppEvent ev{};
+                    ev.kind = AppEvent::Kind::Progress;
+                    ev.message = msg;
+                    post_event(std::move(ev));
+                };
                 auto info = clipforge::probe_video(path);
                 std::vector<clipforge::Clip> clips;
                 size_t count = 0;
                 if (mode == clipforge::DetectMode::Scenes) {
-                    auto times = clipforge::detect_scenes(path, scene_thresh);
+                    auto times = clipforge::detect_scenes(path, scene_thresh, cancel.get(), on_prog);
                     count = times.size();
                     clips = clipforge::make_scene_candidates(times, info.duration, clip_len);
                 } else {
-                    auto samples = clipforge::detect_audio_peaks(path);
+                    if (!info.has_audio) {
+                        throw std::runtime_error("В этом видео нет звуковой дорожки. Выберите режим «Сцены».");
+                    }
+                    auto samples = clipforge::detect_audio_peaks(path, cancel.get(), on_prog);
                     count = samples.size();
                     clips = clipforge::make_audio_candidates(samples, info.duration, clip_len, audio_delta);
                 }
+                if (!alive->load()) return;
                 AppEvent ev{};
                 ev.kind = AppEvent::Kind::Analyzed;
                 ev.video_info = info;
@@ -724,12 +782,13 @@ private:
                 ev.scene_count = count;
                 post_event(std::move(ev));
             } catch (const std::exception& exc) {
+                if (!alive->load()) return;
                 AppEvent ev{};
                 ev.kind = AppEvent::Kind::Error;
                 ev.message = clipforge::utf8_to_wide(exc.what());
                 post_event(std::move(ev));
             }
-        }).detach();
+        });
     }
 
     void on_select_clip() {
@@ -1064,13 +1123,25 @@ private:
         }
         std::wstring source = source_;
         std::wstring folder = output_dir_;
+        auto alive = alive_;
+        auto cancel = cancel_flag_;
 
         set_busy(true, L"Экспортирую " + std::to_wstring(selected_clips.size()) + L" клип(ов)…");
 
-        std::thread([this, selected_clips, exp_mode, tag, source, folder]() {
+        start_worker([this, alive, cancel, selected_clips, exp_mode, tag, source, folder]() {
             std::vector<std::wstring> outputs;
             try {
                 for (size_t i = 0; i < selected_clips.size(); ++i) {
+                    if (cancel->is_cancelled()) {
+                        throw std::runtime_error("Операция отменена.");
+                    }
+                    if (alive->load()) {
+                        AppEvent pev{};
+                        pev.kind = AppEvent::Kind::Progress;
+                        pev.message = L"Экспорт: " + std::to_wstring(i + 1) + L" / " +
+                                      std::to_wstring(selected_clips.size());
+                        post_event(std::move(pev));
+                    }
                     const auto& clip = selected_clips[i];
                     std::wstring stamp = clipforge::format_time(clip.start);
                     for (wchar_t& ch : stamp) {
@@ -1080,20 +1151,22 @@ private:
                     std::swprintf(stem_buf, 128, L"ClipForge_%02zu_%ls_%ls",
                                   i + 1, stamp.c_str(), tag);
                     std::wstring dest = clipforge::unique_output_path(folder, stem_buf);
-                    clipforge::export_clip(source, clip, dest, exp_mode);
+                    clipforge::export_clip(source, clip, dest, exp_mode, cancel.get());
                     outputs.push_back(dest);
                 }
+                if (!alive->load()) return;
                 AppEvent ev{};
                 ev.kind = AppEvent::Kind::Exported;
                 ev.exported_paths = std::move(outputs);
                 post_event(std::move(ev));
             } catch (const std::exception& exc) {
+                if (!alive->load()) return;
                 AppEvent ev{};
                 ev.kind = AppEvent::Kind::Error;
                 ev.message = clipforge::utf8_to_wide(exc.what());
                 post_event(std::move(ev));
             }
-        }).detach();
+        });
     }
 
     void handle_events() {
@@ -1107,8 +1180,14 @@ private:
             local.pop();
 
             switch (ev.kind) {
+                case AppEvent::Kind::Progress:
+                    if (busy_) {
+                        SetWindowTextW(lbl_status_, ev.message.c_str());
+                    }
+                    break;
+
                 case AppEvent::Kind::Error:
-                    set_busy(false, L"Операция завершилась с ошибкой.");
+                    set_busy(false, L"Операция остановлена.");
                     MessageBoxW(hwnd_, ev.message.c_str(), L"ClipForge", MB_ICONERROR | MB_OK);
                     break;
 
@@ -1200,9 +1279,10 @@ private:
                 border = kBorderBtn;
                 fg = kTextSubtle;
             }
-        } else if (id == ID_DELETE_BTN) {
-            bg = (pressed || hovered) ? kDangerBtnHover : kSecBtn;
-            border = hovered ? kDangerBtnHover : kBorderBtn;
+        } else if (id == ID_DELETE_BTN || id == ID_CANCEL_BTN) {
+            bg = disabled ? kAccentDisabled : ((pressed || hovered) ? kDangerBtnHover : kSecBtn);
+            border = (!disabled && hovered) ? kDangerBtnHover : kBorderBtn;
+            fg = disabled ? kTextHint : kTextPrimary;
         } else {
             bg = disabled ? kAccentDisabled : (pressed || hovered ? kSecBtnHover : kSecBtn);
             border = kBorderBtn;
@@ -1210,7 +1290,7 @@ private:
         }
 
         bool on_card = (id != ID_ANALYZE_BTN && id != ID_MODE_BTN && id != ID_LEN_BTN &&
-                        id != ID_SENS_BTN && id != ID_SUPPORT_BTN);
+                        id != ID_SENS_BTN && id != ID_SUPPORT_BTN && id != ID_CANCEL_BTN);
         FillRect(hdc, &rc, on_card ? br_card_ : br_main_);
 
         HBRUSH btn_br = CreateSolidBrush(bg);
@@ -1261,8 +1341,9 @@ private:
 
             case WM_GETMINMAXINFO: {
                 auto* mmi = reinterpret_cast<MINMAXINFO*>(lparam);
-                mmi->ptMinTrackSize.x = sx(1050);
-                mmi->ptMinTrackSize.y = sx(640);
+                int max_screen_w = std::max(640, GetSystemMetrics(SM_CXSCREEN) - 40);
+                mmi->ptMinTrackSize.x = std::min(sx(980), max_screen_w);
+                mmi->ptMinTrackSize.y = std::min(sx(640), std::max(480, GetSystemMetrics(SM_CYSCREEN) - 40));
                 return 0;
             }
 
@@ -1363,7 +1444,18 @@ private:
                 if (HIWORD(wparam) == BN_CLICKED) {
                     switch (id) {
                         case ID_CHOOSE_FILE_BTN: choose_file(); break;
+                        case ID_QUALITY_BTN:
+                            max_height_ = (max_height_ == 720) ? 1080 : 720;
+                            SetWindowTextW(btn_quality_, max_height_ == 720 ? L"720p" : L"1080p");
+                            break;
                         case ID_URL_BTN: download_url(); break;
+                        case ID_CANCEL_BTN:
+                            if (busy_) {
+                                SetWindowTextW(lbl_status_, L"Отменяю…");
+                                EnableWindow(btn_cancel_, FALSE);
+                                cancel_flag_->cancel();
+                            }
+                            break;
                         case ID_ANALYZE_BTN: analyze(); break;
                         case ID_MODE_BTN:
                             detect_mode_ = (detect_mode_ == clipforge::DetectMode::Scenes)
@@ -1441,6 +1533,11 @@ private:
                 return 0;
 
             case WM_DESTROY:
+                alive_->store(false);
+                cancel_flag_->cancel();
+                if (worker_thread_.joinable()) {
+                    worker_thread_.join();
+                }
                 PostQuitMessage(0);
                 return 0;
         }

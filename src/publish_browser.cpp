@@ -13,6 +13,7 @@
 #include <atomic>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <regex>
 #include <string>
 #include <vector>
@@ -100,6 +101,9 @@ std::string json_escape_utf8(const std::string& s) {
     return out;
 }
 
+class PublishBrowserWindow;
+static PublishBrowserWindow* g_browser_window = nullptr;
+
 class PublishBrowserWindow {
 public:
     PublishBrowserWindow(HINSTANCE hinst, std::vector<std::wstring> clips, std::wstring initial_url)
@@ -126,20 +130,25 @@ public:
     }
 
     bool create(HWND parent) {
-        WNDCLASSEXW wc{};
-        wc.cbSize = sizeof(wc);
-        wc.lpfnWndProc = wnd_proc;
-        wc.hInstance = hinst_;
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hIcon = static_cast<HICON>(LoadImageW(
-            hinst_, MAKEINTRESOURCEW(101), IMAGE_ICON,
-            GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
-        wc.lpszClassName = L"ClipForgePublishBrowser";
-        RegisterClassExW(&wc);
+        static bool class_registered = false;
+        const wchar_t* kClassName = L"ClipForgePublishBrowser";
+        if (!class_registered) {
+            WNDCLASSEXW wc{};
+            wc.cbSize = sizeof(wc);
+            wc.lpfnWndProc = wnd_proc;
+            wc.hInstance = hinst_;
+            wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+            wc.hIcon = static_cast<HICON>(LoadImageW(
+                hinst_, MAKEINTRESOURCEW(101), IMAGE_ICON,
+                GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
+            wc.lpszClassName = kClassName;
+            RegisterClassExW(&wc);
+            class_registered = true;
+        }
 
         hwnd_ = CreateWindowExW(
             0,
-            wc.lpszClassName,
+            kClassName,
             L"ClipForge — Встроенный браузер публикации",
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT, CW_USEDEFAULT, 1220, 820,
@@ -182,6 +191,7 @@ private:
     size_t clip_index_ = 0;
     std::wstring initial_url_;
     int inject_retries_ = 0;
+    std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
 
     int sx(int px) const {
         UINT dpi = hwnd_ ? GetDpiForWindow(hwnd_) : 96;
@@ -292,8 +302,10 @@ private:
         std::error_code ec;
         fs::create_directories(profile_dir, ec);
 
+        auto alive = alive_;
         auto* env_cb = new ComCallback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler, HRESULT, ICoreWebView2Environment*>(
-            [this](HRESULT result, ICoreWebView2Environment* env) -> HRESULT {
+            [this, alive](HRESULT result, ICoreWebView2Environment* env) -> HRESULT {
+                if (!alive->load()) return S_OK;
                 if (FAILED(result) || !env) {
                     MessageBoxW(hwnd_,
                                 L"Не удалось запустить встроенный браузер WebView2. Убедитесь, что установлен Microsoft Edge WebView2 Runtime.",
@@ -301,7 +313,8 @@ private:
                     return S_OK;
                 }
                 auto* ctrl_cb = new ComCallback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler, HRESULT, ICoreWebView2Controller*>(
-                    [this](HRESULT res2, ICoreWebView2Controller* controller) -> HRESULT {
+                    [this, alive](HRESULT res2, ICoreWebView2Controller* controller) -> HRESULT {
+                        if (!alive->load()) return S_OK;
                         if (FAILED(res2) || !controller) return S_OK;
                         controller_ = controller;
                         controller_->AddRef();
@@ -529,6 +542,12 @@ private:
             }
 
             case WM_DESTROY:
+                alive_->store(false);
+                SetWindowLongPtrW(hwnd_, GWLP_USERDATA, 0);
+                if (g_browser_window == this) {
+                    g_browser_window = nullptr;
+                }
+                delete this;
                 return 0;
         }
         return DefWindowProcW(hwnd_, msg, wparam, lparam);
@@ -550,8 +569,6 @@ private:
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
 };
-
-PublishBrowserWindow* g_browser_window = nullptr;
 
 }  // namespace
 

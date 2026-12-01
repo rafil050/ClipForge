@@ -23,6 +23,14 @@ namespace fs = std::filesystem;
 
 namespace clipforge {
 
+void CancelFlag::cancel() {
+    cancelled.store(true);
+    std::lock_guard<std::mutex> lock(proc_mutex);
+    if (active_process) {
+        TerminateProcess(static_cast<HANDLE>(active_process), 1);
+    }
+}
+
 namespace {
 
 const std::array<std::wstring, 6> kVideoExtensions = {
@@ -105,17 +113,46 @@ struct ProcessResult {
     std::string stderr_data;
 };
 
-std::string read_pipe_all(HANDLE hPipe) {
+using LineCallback = std::function<void(const std::string& line)>;
+
+std::string read_pipe_stream(HANDLE hPipe, const LineCallback& on_line) {
     std::string result;
-    char buf[8192];
+    std::string pending;
+    char buf[4096];
     DWORD bytes_read = 0;
     while (ReadFile(hPipe, buf, sizeof(buf), &bytes_read, nullptr) && bytes_read > 0) {
         result.append(buf, bytes_read);
+        if (on_line) {
+            pending.append(buf, bytes_read);
+            size_t pos = 0;
+            while (true) {
+                size_t nl = pending.find_first_of("\r\n", pos);
+                if (nl == std::string::npos) {
+                    pending.erase(0, pos);
+                    break;
+                }
+                if (nl > pos) {
+                    on_line(pending.substr(pos, nl - pos));
+                }
+                pos = nl + 1;
+            }
+        }
+    }
+    if (on_line && !pending.empty()) {
+        on_line(pending);
     }
     return result;
 }
 
-ProcessResult run_process_capture(const std::vector<std::wstring>& args) {
+ProcessResult run_process_capture(
+    const std::vector<std::wstring>& args,
+    CancelFlag* cancel = nullptr,
+    const LineCallback& on_stdout_line = nullptr,
+    const LineCallback& on_stderr_line = nullptr) {
+    if (cancel && cancel->is_cancelled()) {
+        throw std::runtime_error("Операция отменена.");
+    }
+
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
@@ -169,20 +206,37 @@ ProcessResult run_process_capture(const std::vector<std::wstring>& args) {
         throw std::runtime_error("Не удалось запустить процесс: " + wide_to_utf8(args[0]));
     }
 
+    if (cancel) {
+        std::lock_guard<std::mutex> lock(cancel->proc_mutex);
+        cancel->active_process = pi.hProcess;
+        if (cancel->is_cancelled()) {
+            TerminateProcess(pi.hProcess, 1);
+        }
+    }
+
     ProcessResult res;
     std::thread stderr_thread([&]() {
-        res.stderr_data = read_pipe_all(stderr_read);
+        res.stderr_data = read_pipe_stream(stderr_read, on_stderr_line);
     });
-    res.stdout_data = read_pipe_all(stdout_read);
+    res.stdout_data = read_pipe_stream(stdout_read, on_stdout_line);
     stderr_thread.join();
 
     WaitForSingleObject(pi.hProcess, INFINITE);
     GetExitCodeProcess(pi.hProcess, &res.exit_code);
 
+    if (cancel) {
+        std::lock_guard<std::mutex> lock(cancel->proc_mutex);
+        cancel->active_process = nullptr;
+    }
+
     CloseHandle(stdout_read);
     CloseHandle(stderr_read);
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
+
+    if (cancel && cancel->is_cancelled()) {
+        throw std::runtime_error("Операция отменена.");
+    }
     return res;
 }
 
@@ -200,21 +254,32 @@ std::wstring get_exe_dir() {
 
 }  // namespace
 
-std::wstring utf8_to_wide(const std::string& utf8) {
-    if (utf8.empty()) return L"";
-    int needed = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+std::wstring utf8_to_wide(const std::string& str) {
+    if (str.empty()) return L"";
+    int needed = MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, str.data(), static_cast<int>(str.size()), nullptr, 0);
+    UINT cp = CP_UTF8;
+    DWORD flags = MB_ERR_INVALID_CHARS;
+    if (needed <= 0) {
+        cp = CP_ACP;
+        flags = 0;
+        needed = MultiByteToWideChar(
+            cp, flags, str.data(), static_cast<int>(str.size()), nullptr, 0);
+    }
     if (needed <= 0) return L"";
     std::wstring out(static_cast<size_t>(needed), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), out.data(), needed);
+    MultiByteToWideChar(cp, flags, str.data(), static_cast<int>(str.size()), out.data(), needed);
     return out;
 }
 
 std::string wide_to_utf8(const std::wstring& wide) {
     if (wide.empty()) return "";
-    int needed = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+    int needed = WideCharToMultiByte(
+        CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
     if (needed <= 0) return "";
     std::string out(static_cast<size_t>(needed), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), out.data(), needed, nullptr, nullptr);
+    WideCharToMultiByte(
+        CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), out.data(), needed, nullptr, nullptr);
     return out;
 }
 
@@ -280,7 +345,7 @@ std::wstring format_time(double seconds) {
     return buf;
 }
 
-std::wstring crack_and_validate_http_url(const std::wstring& raw_value) {
+static std::wstring crack_and_validate_http_url(const std::wstring& raw_value) {
     std::wstring value = trim_ws(raw_value);
     if (value.empty()) {
         throw std::invalid_argument("Введите полную ссылку, начинающуюся с http:// или https://.");
@@ -422,7 +487,6 @@ std::vector<Clip> make_audio_candidates(
         return {};
     }
 
-    // Bucket into 1-second bins (max RMS dB per second)
     size_t num_bins = static_cast<size_t>(std::ceil(duration)) + 1;
     std::vector<double> bins(num_bins, -100.0);
     std::vector<bool> has_bin(num_bins, false);
@@ -560,12 +624,22 @@ VideoInfo probe_video(const std::wstring& path) {
 
     VideoInfo info{};
     std::smatch m;
+
+    // Parse duration specifically from the "format" object if present
+    size_t fmt_pos = res.stdout_data.find("\"format\"");
+    std::string dur_scope = (fmt_pos != std::string::npos)
+        ? res.stdout_data.substr(fmt_pos)
+        : res.stdout_data;
     static const std::regex dur_re(R"xxx("duration"\s*:\s*"?([0-9]+(?:\.[0-9]+)?)"?)xxx");
-    if (std::regex_search(res.stdout_data, m, dur_re)) {
+    if (std::regex_search(dur_scope, m, dur_re)) {
+        info.duration = std::stod(m[1].str());
+    } else if (std::regex_search(res.stdout_data, m, dur_re)) {
         info.duration = std::stod(m[1].str());
     }
 
-    // Find video stream block
+    info.has_audio = (res.stdout_data.find("\"codec_type\": \"audio\"") != std::string::npos ||
+                      res.stdout_data.find("\"codec_type\":\"audio\"") != std::string::npos);
+
     size_t pos = res.stdout_data.find("\"codec_type\": \"video\"");
     if (pos == std::string::npos) {
         pos = res.stdout_data.find("\"codec_type\":\"video\"");
@@ -588,7 +662,11 @@ VideoInfo probe_video(const std::wstring& path) {
     return info;
 }
 
-std::vector<double> detect_scenes(const std::wstring& path, double threshold) {
+std::vector<double> detect_scenes(
+    const std::wstring& path,
+    double threshold,
+    CancelFlag* cancel,
+    const ProgressCallback& on_progress) {
     std::wstring ffmpeg = executable(L"ffmpeg");
     if (ffmpeg.empty()) {
         throw std::runtime_error("Не найден ffmpeg. Установите FFmpeg и добавьте его в PATH.");
@@ -596,6 +674,22 @@ std::vector<double> detect_scenes(const std::wstring& path, double threshold) {
 
     wchar_t filter_buf[160];
     std::swprintf(filter_buf, 160, L"fps=4,scale=320:-2,select='gt(scene,%.2f)',showinfo", threshold);
+
+    double last_reported = -10.0;
+    auto on_err_line = [&](const std::string& line) {
+        if (!on_progress) return;
+        size_t p = line.find("pts_time:");
+        if (p != std::string::npos) {
+            try {
+                double t = std::stod(line.substr(p + 9));
+                if (t - last_reported >= 5.0) {
+                    last_reported = t;
+                    on_progress(L"Поиск сцен: " + format_time(t));
+                }
+            } catch (...) {
+            }
+        }
+    };
 
     ProcessResult res = run_process_capture({
         ffmpeg,
@@ -606,7 +700,7 @@ std::vector<double> detect_scenes(const std::wstring& path, double threshold) {
         L"-vf", filter_buf,
         L"-f", L"null",
         L"-",
-    });
+    }, cancel, nullptr, on_err_line);
     if (res.exit_code != 0) {
         throw std::runtime_error("Анализ видео не удался: " + tail_str(res.stderr_data, 1600));
     }
@@ -621,11 +715,30 @@ std::vector<double> detect_scenes(const std::wstring& path, double threshold) {
     return times;
 }
 
-std::vector<AudioSample> detect_audio_peaks(const std::wstring& path) {
+std::vector<AudioSample> detect_audio_peaks(
+    const std::wstring& path,
+    CancelFlag* cancel,
+    const ProgressCallback& on_progress) {
     std::wstring ffmpeg = executable(L"ffmpeg");
     if (ffmpeg.empty()) {
         throw std::runtime_error("Не найден ffmpeg. Установите FFmpeg и добавьте его в PATH.");
     }
+
+    double last_reported = -10.0;
+    auto on_out_line = [&](const std::string& line) {
+        if (!on_progress) return;
+        size_t p = line.find("pts_time:");
+        if (p != std::string::npos) {
+            try {
+                double t = std::stod(line.substr(p + 9));
+                if (t - last_reported >= 15.0) {
+                    last_reported = t;
+                    on_progress(L"Анализ звука: " + format_time(t));
+                }
+            } catch (...) {
+            }
+        }
+    };
 
     ProcessResult res = run_process_capture({
         ffmpeg,
@@ -636,7 +749,7 @@ std::vector<AudioSample> detect_audio_peaks(const std::wstring& path) {
         L"-af", L"asetnsamples=n=44100,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-",
         L"-f", L"null",
         L"-",
-    });
+    }, cancel, on_out_line, nullptr);
     if (res.exit_code != 0) {
         throw std::runtime_error("Анализ аудио не удался: " + tail_str(res.stderr_data, 1600));
     }
@@ -671,7 +784,11 @@ std::vector<AudioSample> detect_audio_peaks(const std::wstring& path) {
     return samples;
 }
 
-void download_direct_video(const std::wstring& url, const std::wstring& destination) {
+void download_direct_video(
+    const std::wstring& url,
+    const std::wstring& destination,
+    CancelFlag* cancel,
+    const ProgressCallback& on_progress) {
     validate_direct_video_url(url);
 
     URL_COMPONENTSW uc{};
@@ -693,7 +810,7 @@ void download_direct_video(const std::wstring& url, const std::wstring& destinat
 
     bool is_https = (to_lower_ascii(scheme) == L"https");
     HINTERNET hSession = WinHttpOpen(
-        L"ClipForge/1.0 (direct media file fetch)",
+        L"ClipForge/2.0 (direct media file fetch)",
         WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
         WINHTTP_NO_PROXY_NAME,
         WINHTTP_NO_PROXY_BYPASS,
@@ -750,6 +867,7 @@ void download_direct_video(const std::wstring& url, const std::wstring& destinat
         throw std::runtime_error("Не удалось скачать видео: HTTP " + std::to_string(status_code));
     }
 
+    uint64_t total_len = 0;
     wchar_t len_buf[64]{};
     DWORD len_size = sizeof(len_buf);
     if (WinHttpQueryHeaders(
@@ -759,8 +877,8 @@ void download_direct_video(const std::wstring& url, const std::wstring& destinat
             len_buf,
             &len_size,
             WINHTTP_NO_HEADER_INDEX)) {
-        uint64_t content_len = std::wcstoull(len_buf, nullptr, 10);
-        if (content_len > kMaxDownloadBytes) {
+        total_len = std::wcstoull(len_buf, nullptr, 10);
+        if (total_len > kMaxDownloadBytes) {
             cleanup_http();
             throw std::runtime_error("Файл больше допустимого лимита загрузки (2 ГБ).");
         }
@@ -773,9 +891,13 @@ void download_direct_video(const std::wstring& url, const std::wstring& destinat
     }
 
     uint64_t downloaded = 0;
+    uint64_t last_report = 0;
     std::vector<char> buffer(1024 * 1024);
     try {
         while (true) {
+            if (cancel && cancel->is_cancelled()) {
+                throw std::runtime_error("Операция отменена.");
+            }
             DWORD available = 0;
             if (!WinHttpQueryDataAvailable(hRequest, &available)) {
                 throw std::runtime_error("Ошибка при чтении данных.");
@@ -797,6 +919,18 @@ void download_direct_video(const std::wstring& url, const std::wstring& destinat
             if (!out) {
                 throw std::runtime_error("Ошибка записи во временный файл.");
             }
+            if (on_progress && downloaded - last_report >= 2 * 1024 * 1024) {
+                last_report = downloaded;
+                double mb = static_cast<double>(downloaded) / (1024.0 * 1024.0);
+                wchar_t msg[64];
+                if (total_len > 0) {
+                    int pct = static_cast<int>((downloaded * 100ULL) / total_len);
+                    std::swprintf(msg, 64, L"Скачивание: %d%% (%.1f МБ)", pct, mb);
+                } else {
+                    std::swprintf(msg, 64, L"Скачивание: %.1f МБ", mb);
+                }
+                on_progress(msg);
+            }
         }
     } catch (...) {
         out.close();
@@ -816,17 +950,24 @@ void download_direct_video(const std::wstring& url, const std::wstring& destinat
     }
 }
 
-std::wstring download_video_from_url(const std::wstring& url, const std::wstring& temp_dir) {
+std::wstring download_video_from_url(
+    const std::wstring& url,
+    const std::wstring& temp_dir,
+    int max_height,
+    CancelFlag* cancel,
+    const ProgressCallback& on_progress) {
     std::wstring trimmed = trim_ws(url);
     validate_video_url(trimmed);
 
+    static std::atomic<int> dl_counter{0};
+    int dl_id = ++dl_counter;
+
     try {
         std::wstring ext = validate_direct_video_url(trimmed);
-        std::wstring dest = (fs::path(temp_dir) / (L"download" + ext)).wstring();
-        download_direct_video(trimmed, dest);
+        std::wstring dest = (fs::path(temp_dir) / (L"download_" + std::to_wstring(dl_id) + ext)).wstring();
+        download_direct_video(trimmed, dest, cancel, on_progress);
         return dest;
     } catch (const std::invalid_argument&) {
-        // Not a direct file URL: fall back to yt-dlp (YouTube, Twitch, etc.)
     }
 
     std::wstring ytdlp = executable(L"yt-dlp");
@@ -837,24 +978,22 @@ std::wstring download_video_from_url(const std::wstring& url, const std::wstring
     }
 
     fs::path dir(temp_dir);
-    for (const auto& entry : fs::directory_iterator(dir)) {
-        if (entry.is_regular_file()) {
-            std::wstring stem = entry.path().stem().wstring();
-            if (stem == L"download_yt") {
-                std::error_code ec;
-                fs::remove(entry.path(), ec);
-            }
-        }
-    }
+    std::wstring stem = L"download_yt_" + std::to_wstring(dl_id);
+    std::wstring fmt = L"bv*[height<=" + std::to_wstring(max_height) +
+                       L"][ext=mp4]+ba[ext=m4a]/b[height<=" + std::to_wstring(max_height) +
+                       L"][ext=mp4]/bv*[height<=" + std::to_wstring(max_height) + L"]+ba/b";
 
     std::vector<std::wstring> args = {
         ytdlp,
         L"--no-playlist",
         L"--no-part",
+        L"--newline",
+        L"--no-colors",
+        L"--encoding", L"utf-8",
         L"--force-overwrites",
         L"--concurrent-fragments", L"8",
         L"--max-filesize", L"2G",
-        L"-f", L"bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv*[height<=1080]+ba/b",
+        L"-f", fmt,
         L"--merge-output-format", L"mp4",
     };
 
@@ -880,10 +1019,28 @@ std::wstring download_video_from_url(const std::wstring& url, const std::wstring
     }
 
     args.push_back(L"-o");
-    args.push_back((dir / L"download_yt.%(ext)s").wstring());
+    args.push_back((dir / (stem + L".%(ext)s")).wstring());
     args.push_back(trimmed);
 
-    ProcessResult res = run_process_capture(args);
+    auto on_out_line = [&](const std::string& line) {
+        if (!on_progress) return;
+        if (line.find("[download]") != std::string::npos) {
+            std::smatch m;
+            static const std::regex pct_re(R"(([0-9]+(?:\.[0-9]+)?)%)");
+            if (std::regex_search(line, m, pct_re)) {
+                std::wstring status = L"Загрузка: " + utf8_to_wide(m[1].str()) + L"%";
+                static const std::regex spd_re(R"(at\s+([^\s]+/s))");
+                if (std::regex_search(line, m, spd_re)) {
+                    status += L" (" + utf8_to_wide(m[1].str()) + L")";
+                }
+                on_progress(status);
+            }
+        } else if (line.find("[Merger]") != std::string::npos) {
+            on_progress(L"Объединяю видео и звук…");
+        }
+    };
+
+    ProcessResult res = run_process_capture(args, cancel, on_out_line, nullptr);
     if (res.exit_code != 0) {
         std::string err = tail_str(res.stderr_data, 1200);
         if (err.empty()) err = tail_str(res.stdout_data, 1200);
@@ -898,13 +1055,13 @@ std::wstring download_video_from_url(const std::wstring& url, const std::wstring
         throw std::runtime_error("Не удалось скачать видео по ссылке:\n" + err);
     }
 
-    fs::path mp4_out = dir / L"download_yt.mp4";
+    fs::path mp4_out = dir / (stem + L".mp4");
     if (fs::exists(mp4_out) && fs::file_size(mp4_out) > 0) {
         return mp4_out.wstring();
     }
 
     for (const auto& entry : fs::directory_iterator(dir)) {
-        if (entry.is_regular_file() && entry.path().stem().wstring() == L"download_yt") {
+        if (entry.is_regular_file() && entry.path().stem().wstring() == stem) {
             return entry.path().wstring();
         }
     }
@@ -916,7 +1073,8 @@ void export_clip(
     const std::wstring& source,
     const Clip& clip,
     const std::wstring& destination,
-    ExportMode mode) {
+    ExportMode mode,
+    CancelFlag* cancel) {
     std::wstring ffmpeg = executable(L"ffmpeg");
     if (ffmpeg.empty()) {
         throw std::runtime_error("Не найден ffmpeg. Установите FFmpeg и добавьте его в PATH.");
@@ -950,7 +1108,7 @@ void export_clip(
         args.insert(args.end(), {
             L"-filter_complex",
             L"[0:v]split=2[bg][fg];"
-            L"[bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=20:5,setsar=1[bg_blur];"
+            L"[bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=16:2,setsar=1[bg_blur];"
             L"[fg]scale=1080:1920:force_original_aspect_ratio=decrease,setsar=1[fg_s];"
             L"[bg_blur][fg_s]overlay=(W-w)/2:(H-h)/2[v]",
             L"-map", L"[v]",
@@ -981,7 +1139,7 @@ void export_clip(
         });
     }
 
-    ProcessResult res = run_process_capture(args);
+    ProcessResult res = run_process_capture(args, cancel);
     if (res.exit_code != 0) {
         std::error_code ec;
         fs::remove(fs::path(destination), ec);

@@ -1,7 +1,10 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -22,19 +25,12 @@ struct VideoInfo {
     double duration = 0.0;
     int width = 0;
     int height = 0;
+    bool has_audio = false;
 };
 
 enum class DetectMode {
     Scenes,
     AudioPeaks,
-};
-
-struct AnalyzeOptions {
-    DetectMode mode = DetectMode::Scenes;
-    double clip_length = 22.0;
-    double scene_threshold = kSceneThreshold;
-    double audio_delta_db = 4.0;
-    std::size_t max_candidates = 12;
 };
 
 enum class ExportMode {
@@ -48,6 +44,18 @@ struct AudioSample {
     double time = 0.0;
     double rms_db = -100.0;
 };
+
+struct CancelFlag {
+    std::atomic<bool> cancelled{false};
+    std::mutex proc_mutex;
+    void* active_process = nullptr;
+
+    void cancel();
+    bool is_cancelled() const { return cancelled.load(); }
+    void reset() { cancelled.store(false); }
+};
+
+using ProgressCallback = std::function<void(const std::wstring& status)>;
 
 double parse_time(const std::wstring& value);
 std::wstring format_time(double seconds);
@@ -74,15 +82,35 @@ std::wstring utf8_to_wide(const std::string& utf8);
 std::string wide_to_utf8(const std::wstring& wide);
 
 VideoInfo probe_video(const std::wstring& path);
-std::vector<double> detect_scenes(const std::wstring& path, double threshold = kSceneThreshold);
-std::vector<AudioSample> detect_audio_peaks(const std::wstring& path);
-void download_direct_video(const std::wstring& url, const std::wstring& destination);
-std::wstring download_video_from_url(const std::wstring& url, const std::wstring& temp_dir);
+std::vector<double> detect_scenes(
+    const std::wstring& path,
+    double threshold = kSceneThreshold,
+    CancelFlag* cancel = nullptr,
+    const ProgressCallback& on_progress = nullptr);
+
+std::vector<AudioSample> detect_audio_peaks(
+    const std::wstring& path,
+    CancelFlag* cancel = nullptr,
+    const ProgressCallback& on_progress = nullptr);
+
+void download_direct_video(
+    const std::wstring& url,
+    const std::wstring& destination,
+    CancelFlag* cancel = nullptr,
+    const ProgressCallback& on_progress = nullptr);
+
+std::wstring download_video_from_url(
+    const std::wstring& url,
+    const std::wstring& temp_dir,
+    int max_height = 1080,
+    CancelFlag* cancel = nullptr,
+    const ProgressCallback& on_progress = nullptr);
 
 void export_clip(
     const std::wstring& source,
     const Clip& clip,
     const std::wstring& destination,
-    ExportMode mode);
+    ExportMode mode,
+    CancelFlag* cancel = nullptr);
 
 }  // namespace clipforge
