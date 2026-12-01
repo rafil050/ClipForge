@@ -594,8 +594,8 @@ std::vector<double> detect_scenes(const std::wstring& path, double threshold) {
         throw std::runtime_error("Не найден ffmpeg. Установите FFmpeg и добавьте его в PATH.");
     }
 
-    wchar_t filter_buf[128];
-    std::swprintf(filter_buf, 128, L"select='gt(scene,%.2f)',showinfo", threshold);
+    wchar_t filter_buf[160];
+    std::swprintf(filter_buf, 160, L"fps=4,scale=320:-2,select='gt(scene,%.2f)',showinfo", threshold);
 
     ProcessResult res = run_process_capture({
         ffmpeg,
@@ -852,8 +852,9 @@ std::wstring download_video_from_url(const std::wstring& url, const std::wstring
         L"--no-playlist",
         L"--no-part",
         L"--force-overwrites",
+        L"--concurrent-fragments", L"8",
         L"--max-filesize", L"2G",
-        L"-f", L"bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
+        L"-f", L"bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv*[height<=1080]+ba/b",
         L"--merge-output-format", L"mp4",
     };
 
@@ -955,7 +956,7 @@ void export_clip(
             L"-map", L"[v]",
             L"-map", L"0:a?",
             L"-c:v", L"libx264",
-            L"-preset", L"medium",
+            L"-preset", L"veryfast",
             L"-crf", L"20",
             L"-c:a", L"aac",
             L"-b:a", L"192k",
@@ -971,7 +972,7 @@ void export_clip(
             L"-map", L"0:a?",
             L"-vf", video_filter,
             L"-c:v", L"libx264",
-            L"-preset", L"medium",
+            L"-preset", L"veryfast",
             L"-crf", L"20",
             L"-c:a", L"aac",
             L"-b:a", L"192k",
