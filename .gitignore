@@ -1,0 +1,19 @@
+# Build outputs
+build/
+dist/
+ClipForge.exe
+
+# Bundled large third-party binaries (distributed via Releases / setup script)
+bin/*.exe
+third_party/
+
+# User secrets / cookies
+cookies.txt
+
+# IDE / OS
+.vs/
+*.user
+*.pdb
+*.obj
+*.res
+Thumbs.db

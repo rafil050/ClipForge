@@ -1,0 +1,4 @@
+#include <windows.h>
+
+101 ICON "clipforge.ico"
+1 RT_MANIFEST "clipforge.manifest"
