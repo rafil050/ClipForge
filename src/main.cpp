@@ -1563,7 +1563,19 @@ private:
 
                 case AppEvent::Kind::Error:
                     set_busy(false, L"Операция остановлена.");
-                    MessageBoxW(hwnd_, ev.message.c_str(), L"ClipForge", MB_ICONERROR | MB_OK);
+                    if (ev.message.find(L"YouTube запросил авторизацию") != std::wstring::npos) {
+                        if (MessageBoxW(
+                                hwnd_,
+                                L"YouTube запросил авторизацию.\n\n"
+                                L"Открыть встроенный браузер, чтобы войти в ваш YouTube-аккаунт?\n"
+                                L"После входа программа сама сохранит cookies и больше не придётся переносить их вручную.",
+                                L"ClipForge — Вход в YouTube",
+                                MB_ICONQUESTION | MB_YESNO) == IDYES) {
+                            clipforge::open_publish_browser(hwnd_, hinst_, last_exported_, L"https://www.youtube.com");
+                        }
+                    } else {
+                        MessageBoxW(hwnd_, ev.message.c_str(), L"ClipForge", MB_ICONERROR | MB_OK);
+                    }
                     break;
 
                 case AppEvent::Kind::Downloaded:

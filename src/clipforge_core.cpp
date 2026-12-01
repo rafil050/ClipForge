@@ -1009,13 +1009,23 @@ std::wstring download_video_from_url(
         args.push_back(L"deno:" + deno);
     }
 
+    fs::path cookies_path;
     std::wstring exe_dir = get_exe_dir();
-    if (!exe_dir.empty()) {
-        fs::path cookies_path = fs::path(exe_dir) / L"cookies.txt";
-        if (fs::exists(cookies_path)) {
-            args.push_back(L"--cookies");
-            args.push_back(cookies_path.wstring());
+    if (!exe_dir.empty() && fs::exists(fs::path(exe_dir) / L"cookies.txt")) {
+        cookies_path = fs::path(exe_dir) / L"cookies.txt";
+    } else {
+        wchar_t local_app[MAX_PATH]{};
+        DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, MAX_PATH);
+        if (n > 0 && n < MAX_PATH) {
+            fs::path app_cookies = fs::path(local_app) / L"ClipForge" / L"cookies.txt";
+            if (fs::exists(app_cookies)) {
+                cookies_path = app_cookies;
+            }
         }
+    }
+    if (!cookies_path.empty()) {
+        args.push_back(L"--cookies");
+        args.push_back(cookies_path.wstring());
     }
 
     args.push_back(L"-o");

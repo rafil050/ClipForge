@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <regex>
@@ -326,6 +327,16 @@ private:
                                 settings->put_AreDefaultContextMenusEnabled(TRUE);
                                 settings->Release();
                             }
+                            EventRegistrationToken nav_token{};
+                            auto* nav_cb = new ComCallback<ICoreWebView2NavigationCompletedEventHandler, ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs*>(
+                                [this, alive](ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs*) -> HRESULT {
+                                    if (alive->load()) {
+                                        sync_cookies_to_file();
+                                    }
+                                    return S_OK;
+                                });
+                            webview_->add_NavigationCompleted(nav_cb, &nav_token);
+                            nav_cb->Release();
                             webview_->Navigate(initial_url_.c_str());
                         }
                         layout();
@@ -344,6 +355,84 @@ private:
                         L"Не удалось инициализировать WebView2.",
                         L"ClipForge", MB_ICONERROR | MB_OK);
         }
+    }
+
+    void sync_cookies_to_file() {
+        if (!webview_) return;
+        ICoreWebView2_2* wv2 = nullptr;
+        if (FAILED(webview_->QueryInterface(IID_PPV_ARGS(&wv2))) || !wv2) return;
+        ICoreWebView2CookieManager* mgr = nullptr;
+        if (FAILED(wv2->get_CookieManager(&mgr)) || !mgr) {
+            wv2->Release();
+            return;
+        }
+        wv2->Release();
+
+        auto alive = alive_;
+        auto* cb = new ComCallback<ICoreWebView2GetCookiesCompletedHandler, HRESULT, ICoreWebView2CookieList*>(
+            [alive](HRESULT hr, ICoreWebView2CookieList* list) -> HRESULT {
+                if (FAILED(hr) || !list) return S_OK;
+                UINT count = 0;
+                list->get_Count(&count);
+                if (count == 0) return S_OK;
+
+                wchar_t local_app[MAX_PATH]{};
+                DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, MAX_PATH);
+                fs::path out_dir = (n > 0 && n < MAX_PATH)
+                    ? (fs::path(local_app) / L"ClipForge")
+                    : fs::temp_directory_path();
+                std::error_code ec;
+                fs::create_directories(out_dir, ec);
+                fs::path cookies_path = out_dir / L"cookies.txt";
+
+                std::ofstream out(cookies_path, std::ios::binary | std::ios::trunc);
+                if (!out) return S_OK;
+                out << "# Netscape HTTP Cookie File\n";
+
+                for (UINT i = 0; i < count; ++i) {
+                    ICoreWebView2Cookie* cookie = nullptr;
+                    if (FAILED(list->GetValueAtIndex(i, &cookie)) || !cookie) continue;
+
+                    LPWSTR w_domain = nullptr, w_path = nullptr, w_name = nullptr, w_value = nullptr;
+                    BOOL is_secure = FALSE;
+                    double expires = 0.0;
+                    cookie->get_Domain(&w_domain);
+                    cookie->get_Path(&w_path);
+                    cookie->get_Name(&w_name);
+                    cookie->get_Value(&w_value);
+                    cookie->get_IsSecure(&is_secure);
+                    cookie->get_Expires(&expires);
+
+                    if (w_domain && w_path && w_name && w_value) {
+                        std::string domain = wide_to_utf8(w_domain);
+                        std::string path = wide_to_utf8(w_path);
+                        std::string name = wide_to_utf8(w_name);
+                        std::string value = wide_to_utf8(w_value);
+                        bool include_sub = (!domain.empty() && domain[0] == '.');
+                        long long exp_sec = (expires > 0.0) ? static_cast<long long>(expires) : 0LL;
+
+                        out << domain << '\t'
+                            << (include_sub ? "TRUE" : "FALSE") << '\t'
+                            << path << '\t'
+                            << (is_secure ? "TRUE" : "FALSE") << '\t'
+                            << exp_sec << '\t'
+                            << name << '\t'
+                            << value << '\n';
+                    }
+
+                    if (w_domain) CoTaskMemFree(w_domain);
+                    if (w_path) CoTaskMemFree(w_path);
+                    if (w_name) CoTaskMemFree(w_name);
+                    if (w_value) CoTaskMemFree(w_value);
+                    cookie->Release();
+                }
+                out.close();
+                return S_OK;
+            });
+
+        mgr->GetCookies(nullptr, cb);
+        cb->Release();
+        mgr->Release();
     }
 
     void try_inject_clip_file(bool allow_open_dialog) {
