@@ -10,7 +10,7 @@ if errorlevel 1 exit /b 1
 cl /nologo /std:c++17 /EHsc /utf-8 /O2 /W4 /MT /DUNICODE /D_UNICODE ^
    /I src /I third_party\webview2\build\native\include ^
    /Fo:build\cpp\ /Fe:ClipForge.exe ^
-   src\main.cpp src\clipforge_core.cpp src\publish_browser.cpp build\cpp\clipforge.res ^
+   src\main.cpp src\clipforge_core.cpp src\publish_browser.cpp src\history.cpp build\cpp\clipforge.res ^
    /link /SUBSYSTEM:WINDOWS ^
    third_party\webview2\build\native\x64\WebView2LoaderStatic.lib ^
    user32.lib gdi32.lib comctl32.lib comdlg32.lib shell32.lib ole32.lib ^

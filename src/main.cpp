@@ -1,6 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include "clipforge_core.hpp"
+#include "history.hpp"
 #include "publish_browser.hpp"
 
 #include <windows.h>
@@ -63,6 +64,7 @@ enum ControlId {
     ID_SUPPORT_BTN,
     ID_CARD1_TITLE,
     ID_PATH_LABEL,
+    ID_HISTORY_BTN,
     ID_CHOOSE_FILE_BTN,
     ID_URL_EDIT,
     ID_QUALITY_BTN,
@@ -236,6 +238,7 @@ private:
     HWND btn_support_ = nullptr;
     HWND lbl_card1_ = nullptr;
     HWND lbl_path_ = nullptr;
+    HWND btn_history_ = nullptr;
     HWND btn_choose_ = nullptr;
     HWND edit_url_ = nullptr;
     HWND btn_quality_ = nullptr;
@@ -286,6 +289,8 @@ private:
     std::vector<std::wstring> temp_downloads_;
     std::vector<std::wstring> last_exported_;
     std::wstring source_;
+    std::wstring source_url_;
+    std::wstring current_history_id_;
     std::wstring output_dir_;
     double duration_ = 0.0;
     std::vector<clipforge::Clip> clips_;
@@ -385,6 +390,7 @@ private:
 
         lbl_card1_ = make_label(ID_CARD1_TITLE, L"1  Источник видео", font_section_);
         lbl_path_ = make_label(ID_PATH_LABEL, L"Файл не выбран", font_body_, SS_PATHELLIPSIS);
+        btn_history_ = make_button(ID_HISTORY_BTN, L"🕘 История");
         btn_choose_ = make_button(ID_CHOOSE_FILE_BTN, L"Выбрать видео");
         edit_url_ = make_edit(ID_URL_EDIT);
         SendMessageW(edit_url_, EM_SETCUEBANNER, TRUE,
@@ -492,8 +498,10 @@ private:
         MoveWindow(lbl_card1_, cx, cy, inner_w, sx(20), TRUE);
         cy += sx(28);
 
-        int btn_choose_w = sx(150);
-        MoveWindow(lbl_path_, cx, cy + sx(6), inner_w - btn_choose_w - sx(10), sx(22), TRUE);
+        int btn_choose_w = sx(144);
+        int btn_hist_w = sx(106);
+        MoveWindow(lbl_path_, cx, cy + sx(6), inner_w - btn_choose_w - btn_hist_w - sx(18), sx(22), TRUE);
+        MoveWindow(btn_history_, cx + inner_w - btn_choose_w - btn_hist_w - sx(8), cy, btn_hist_w, sx(32), TRUE);
         MoveWindow(btn_choose_, cx + inner_w - btn_choose_w, cy, btn_choose_w, sx(32), TRUE);
         cy += sx(40);
 
@@ -635,6 +643,7 @@ private:
         EnableWindow(btn_quality_, !busy);
         EnableWindow(btn_export_, !busy);
         EnableWindow(btn_choose_, !busy);
+        EnableWindow(btn_history_, !busy);
         EnableWindow(btn_folder_, !busy);
         EnableWindow(btn_cancel_, busy);
         InvalidateRect(btn_analyze_, nullptr, FALSE);
@@ -642,6 +651,7 @@ private:
         InvalidateRect(btn_quality_, nullptr, FALSE);
         InvalidateRect(btn_export_, nullptr, FALSE);
         InvalidateRect(btn_choose_, nullptr, FALSE);
+        InvalidateRect(btn_history_, nullptr, FALSE);
         InvalidateRect(btn_folder_, nullptr, FALSE);
         InvalidateRect(btn_cancel_, nullptr, FALSE);
     }
@@ -743,6 +753,8 @@ private:
             return;
         }
         source_ = path_str;
+        source_url_.clear();
+        current_history_id_.clear();
         SetWindowTextW(lbl_path_, p.filename().wstring().c_str());
         analyze();
     }
@@ -774,10 +786,12 @@ private:
                     post_event(std::move(ev));
                 };
                 std::wstring dest = clipforge::download_video_from_url(url, tmp_dir, max_h, cancel.get(), on_prog);
+                dest = clipforge::move_to_persistent_cache(dest);
                 if (!alive->load()) return;
                 AppEvent ev{};
                 ev.kind = AppEvent::Kind::Downloaded;
                 ev.path = dest;
+                ev.message = url;
                 post_event(std::move(ev));
             } catch (const std::exception& exc) {
                 if (!alive->load()) return;
@@ -838,12 +852,13 @@ private:
                 }
                 int thumb_w = sx(96);
                 int thumb_h = sx(54);
+                std::wstring cache_dir = clipforge::get_cache_dir();
                 for (size_t i = 0; i < clips.size(); ++i) {
                     if (cancel->is_cancelled() || !alive->load()) break;
                     on_prog(L"Создаю превью: " + std::to_wstring(i + 1) + L" / " + std::to_wstring(clips.size()));
                     double mid = (clips[i].start + clips[i].end) * 0.5;
-                    std::wstring bmp = (fs::path(temp_dir_) /
-                                        (L"thumb_" + std::to_wstring(++thumb_counter_) + L".bmp")).wstring();
+                    std::wstring bmp = (fs::path(cache_dir) /
+                                        (L"thumb_" + std::to_wstring(GetTickCount64()) + L"_" + std::to_wstring(i) + L".bmp")).wstring();
                     if (clipforge::extract_clip_thumbnail(path, mid, bmp, thumb_w, thumb_h, cancel.get())) {
                         clips[i].thumb_path = std::move(bmp);
                     }
@@ -895,6 +910,9 @@ private:
             if (clipforge::extract_clip_thumbnail(source_, (start + end) * 0.5, bmp, sx(96), sx(54))) {
                 clips_[static_cast<size_t>(idx)].thumb_path = std::move(bmp);
             }
+            if (!current_history_id_.empty()) {
+                clipforge::save_history_clips(current_history_id_, clips_);
+            }
             refresh_table(idx);
         } catch (const std::exception& exc) {
             MessageBoxW(hwnd_, clipforge::utf8_to_wide(exc.what()).c_str(),
@@ -921,6 +939,9 @@ private:
                 c.thumb_path = std::move(bmp);
             }
             clips_.push_back(std::move(c));
+            if (!current_history_id_.empty()) {
+                clipforge::save_history_clips(current_history_id_, clips_);
+            }
             refresh_table(static_cast<int>(clips_.size()) - 1);
             SetWindowTextW(lbl_status_, L"Фрагмент добавлен.");
         } catch (const std::exception& exc) {
@@ -934,6 +955,9 @@ private:
         if (indices.empty()) return;
         for (auto it = indices.rbegin(); it != indices.rend(); ++it) {
             clips_.erase(clips_.begin() + *it);
+        }
+        if (!current_history_id_.empty()) {
+            clipforge::save_history_clips(current_history_id_, clips_);
         }
         refresh_table();
         SetWindowTextW(lbl_status_, L"Выбранные фрагменты удалены.");
@@ -1176,6 +1200,264 @@ private:
         UpdateWindow(swnd);
     }
 
+    void load_from_history(const clipforge::HistoryEntry& entry) {
+        if (busy_) return;
+        if (!entry.source_path.empty() && fs::exists(fs::path(entry.source_path))) {
+            source_ = entry.source_path;
+            source_url_ = entry.original_url;
+            current_history_id_ = entry.id;
+            duration_ = entry.duration;
+
+            std::wstring display = entry.original_url.empty()
+                ? fs::path(entry.source_path).filename().wstring()
+                : (L"Из истории: " + entry.title);
+            SetWindowTextW(lbl_path_, display.c_str());
+            if (!entry.original_url.empty()) {
+                SetWindowTextW(edit_url_, entry.original_url.c_str());
+            }
+            SetWindowTextW(lbl_source_info_, entry.info_text.c_str());
+
+            auto saved_clips = clipforge::load_history_clips(entry.id);
+            if (!saved_clips.empty()) {
+                clips_ = std::move(saved_clips);
+                refresh_table();
+                SetWindowTextW(lbl_status_, (L"Загружено из истории: фрагментов — " +
+                                             std::to_wstring(clips_.size())).c_str());
+                clipforge::upsert_history_entry(
+                    entry.title, entry.source_path, entry.original_url,
+                    entry.info_text, entry.duration);
+            } else {
+                analyze();
+            }
+        } else if (!entry.original_url.empty()) {
+            SetWindowTextW(edit_url_, entry.original_url.c_str());
+            if (MessageBoxW(hwnd_,
+                            L"Кэш-файл этого видео был удалён.\nСкачать видео заново по сохранённой ссылке?",
+                            L"ClipForge — История", MB_ICONQUESTION | MB_YESNO) == IDYES) {
+                download_url();
+            }
+        } else {
+            MessageBoxW(hwnd_, L"Локальный файл не найден на диске.",
+                        L"ClipForge — История", MB_ICONWARNING | MB_OK);
+        }
+    }
+
+    void open_history_dialog() {
+        if (busy_) return;
+        static const wchar_t* kHistClass = L"ClipForgeHistoryWnd";
+        static bool registered = false;
+        struct HistState {
+            ClipForgeWindow* owner;
+            HBRUSH br_bg;
+            HWND lv;
+            std::vector<clipforge::HistoryEntry> entries;
+        };
+
+        auto fill_lv = [](HistState* st) {
+            ListView_DeleteAllItems(st->lv);
+            st->entries = clipforge::load_history();
+            for (int i = 0; i < static_cast<int>(st->entries.size()); ++i) {
+                const auto& e = st->entries[static_cast<size_t>(i)];
+                std::wstring kind = e.original_url.empty() ? L"Файл" : L"Ссылка";
+                bool exists = !e.source_path.empty() && fs::exists(fs::path(e.source_path));
+                std::wstring info = exists ? e.info_text : (e.info_text + L" (нет файла)");
+
+                LVITEMW item{};
+                item.mask = LVIF_TEXT;
+                item.iItem = i;
+                item.pszText = const_cast<wchar_t*>(e.title.c_str());
+                ListView_InsertItem(st->lv, &item);
+                ListView_SetItemText(st->lv, i, 1, const_cast<wchar_t*>(kind.c_str()));
+                ListView_SetItemText(st->lv, i, 2, const_cast<wchar_t*>(info.c_str()));
+                ListView_SetItemText(st->lv, i, 3, const_cast<wchar_t*>(e.last_used.c_str()));
+            }
+        };
+
+        auto hist_proc = [](HWND hw, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
+            auto* st = reinterpret_cast<HistState*>(GetWindowLongPtrW(hw, GWLP_USERDATA));
+            switch (msg) {
+                case WM_NCCREATE: {
+                    auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+                    st = static_cast<HistState*>(cs->lpCreateParams);
+                    SetWindowLongPtrW(hw, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+                    return TRUE;
+                }
+                case WM_ERASEBKGND: {
+                    HDC hdc = reinterpret_cast<HDC>(wp);
+                    RECT rc{};
+                    GetClientRect(hw, &rc);
+                    FillRect(hdc, &rc, st->br_bg);
+                    return 1;
+                }
+                case WM_DRAWITEM: {
+                    auto* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
+                    HDC hdc = dis->hDC;
+                    RECT rc = dis->rcItem;
+                    bool accent = (dis->CtlID == 4002);
+                    bool danger = (dis->CtlID == 4003 || dis->CtlID == 4004);
+                    COLORREF bg = accent ? kAccent : (danger ? RGB(60, 32, 42) : kSecBtn);
+                    if (dis->itemState & ODS_SELECTED) {
+                        bg = accent ? kAccentHover : (danger ? kDangerBtnHover : kSecBtnHover);
+                    }
+                    FillRect(hdc, &rc, st->br_bg);
+                    HBRUSH br = CreateSolidBrush(bg);
+                    HPEN pen = CreatePen(PS_SOLID, 1, accent ? bg : kBorderBtn);
+                    HGDIOBJ ob = SelectObject(hdc, br);
+                    HGDIOBJ op = SelectObject(hdc, pen);
+                    RoundRect(hdc, rc.left, rc.top, rc.right - 1, rc.bottom - 1, 7, 7);
+                    SelectObject(hdc, ob);
+                    SelectObject(hdc, op);
+                    DeleteObject(br);
+                    DeleteObject(pen);
+                    wchar_t buf[128]{};
+                    GetWindowTextW(dis->hwndItem, buf, 128);
+                    SetBkMode(hdc, TRANSPARENT);
+                    SetTextColor(hdc, kTextWhite);
+                    HGDIOBJ of = SelectObject(hdc, st->owner->font_body_bold_);
+                    DrawTextW(hdc, buf, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    SelectObject(hdc, of);
+                    return TRUE;
+                }
+                case WM_NOTIFY: {
+                    auto* nm = reinterpret_cast<NMHDR*>(lp);
+                    if (nm->idFrom == 4001) {
+                        if (nm->code == NM_CUSTOMDRAW) {
+                            auto* cd = reinterpret_cast<NMLVCUSTOMDRAW*>(lp);
+                            if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+                            if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
+                                int row = static_cast<int>(cd->nmcd.dwItemSpec);
+                                bool sel = (ListView_GetItemState(st->lv, row, LVIS_SELECTED) & LVIS_SELECTED) != 0;
+                                cd->clrText = sel ? kTextWhite : kTextPrimary;
+                                cd->clrTextBk = sel ? kAccentSelected : ((row % 2 == 0) ? kBgTable : kBgTableAlt);
+                                return CDRF_NEWFONT;
+                            }
+                        } else if (nm->code == NM_DBLCLK) {
+                            PostMessageW(hw, WM_COMMAND, MAKEWPARAM(4002, BN_CLICKED), 0);
+                        }
+                    }
+                    return 0;
+                }
+                case WM_COMMAND: {
+                    int id = LOWORD(wp);
+                    if (HIWORD(wp) == BN_CLICKED) {
+                        int sel = ListView_GetNextItem(st->lv, -1, LVNI_SELECTED);
+                        if (id == 4002) {
+                            if (sel < 0 || sel >= static_cast<int>(st->entries.size())) {
+                                MessageBoxW(hw, L"Выберите видео из списка.", L"История", MB_ICONINFORMATION | MB_OK);
+                                return 0;
+                            }
+                            auto entry = st->entries[static_cast<size_t>(sel)];
+                            auto* owner = st->owner;
+                            DestroyWindow(hw);
+                            owner->load_from_history(entry);
+                        } else if (id == 4003) {
+                            if (sel >= 0 && sel < static_cast<int>(st->entries.size())) {
+                                clipforge::remove_history_entry(st->entries[static_cast<size_t>(sel)].id);
+                                ListView_DeleteItem(st->lv, sel);
+                                st->entries.erase(st->entries.begin() + sel);
+                            }
+                        } else if (id == 4004) {
+                            if (MessageBoxW(hw, L"Очистить всю историю и удалить кэшированные видео?",
+                                            L"Очистка истории", MB_ICONQUESTION | MB_YESNO) == IDYES) {
+                                clipforge::clear_history();
+                                ListView_DeleteAllItems(st->lv);
+                                st->entries.clear();
+                            }
+                        } else if (id == 4005) {
+                            DestroyWindow(hw);
+                        }
+                    }
+                    return 0;
+                }
+                case WM_DESTROY:
+                    if (st) {
+                        DeleteObject(st->br_bg);
+                        delete st;
+                        SetWindowLongPtrW(hw, GWLP_USERDATA, 0);
+                    }
+                    return 0;
+            }
+            return DefWindowProcW(hw, msg, wp, lp);
+        };
+
+        if (!registered) {
+            WNDCLASSEXW wc{};
+            wc.cbSize = sizeof(wc);
+            wc.lpfnWndProc = +hist_proc;
+            wc.hInstance = hinst_;
+            wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+            wc.hIcon = static_cast<HICON>(LoadImageW(
+                hinst_, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+                GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
+            wc.lpszClassName = kHistClass;
+            RegisterClassExW(&wc);
+            registered = true;
+        }
+
+        auto* st = new HistState{this, CreateSolidBrush(kBgMain), nullptr, {}};
+        int w = sx(820), h = sx(500);
+        RECT prc{};
+        GetWindowRect(hwnd_, &prc);
+        int x = prc.left + (prc.right - prc.left - w) / 2;
+        int y = prc.top + (prc.bottom - prc.top - h) / 2;
+
+        HWND hw = CreateWindowExW(
+            0, kHistClass, L"История видео — ClipForge",
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+            x, y, w, h, hwnd_, nullptr, hinst_, st);
+        if (!hw) {
+            delete st;
+            return;
+        }
+
+        BOOL dark = TRUE;
+        if (FAILED(DwmSetWindowAttribute(hw, 20, &dark, sizeof(dark)))) {
+            DwmSetWindowAttribute(hw, 19, &dark, sizeof(dark));
+        }
+
+        st->lv = CreateWindowExW(
+            0, WC_LISTVIEWW, L"",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+            sx(16), sx(16), w - sx(48), h - sx(106),
+            hw, reinterpret_cast<HMENU>(static_cast<INT_PTR>(4001)), hinst_, nullptr);
+        SendMessageW(st->lv, WM_SETFONT, reinterpret_cast<WPARAM>(font_body_), TRUE);
+        ListView_SetExtendedListViewStyle(st->lv, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+        ListView_SetBkColor(st->lv, kBgTable);
+        ListView_SetTextBkColor(st->lv, kBgTable);
+        ListView_SetTextColor(st->lv, kTextPrimary);
+        SetWindowTheme(st->lv, L"DarkMode_Explorer", nullptr);
+
+        auto add_hcol = [&](int idx, const wchar_t* title, int cw) {
+            LVCOLUMNW col{};
+            col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
+            col.fmt = LVCFMT_LEFT;
+            col.cx = sx(cw);
+            col.pszText = const_cast<wchar_t*>(title);
+            ListView_InsertColumn(st->lv, idx, &col);
+        };
+        add_hcol(0, L"Видео / Ссылка", 270);
+        add_hcol(1, L"Тип", 70);
+        add_hcol(2, L"Параметры", 280);
+        add_hcol(3, L"Дата", 125);
+
+        fill_lv(st);
+
+        auto add_hbtn = [&](int id, const wchar_t* txt, int bx, int bw) {
+            HWND b = CreateWindowExW(0, L"BUTTON", txt,
+                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                                     bx, h - sx(76), bw, sx(32),
+                                     hw, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), hinst_, nullptr);
+            SendMessageW(b, WM_SETFONT, reinterpret_cast<WPARAM>(font_body_bold_), TRUE);
+        };
+        add_hbtn(4002, L"Открыть и продолжить", sx(16), sx(190));
+        add_hbtn(4003, L"Удалить", sx(214), sx(96));
+        add_hbtn(4004, L"Очистить всё", sx(318), sx(124));
+        add_hbtn(4005, L"Закрыть", w - sx(126), sx(94));
+
+        ShowWindow(hw, SW_SHOW);
+        UpdateWindow(hw);
+    }
+
     void export_selected() {
         if (busy_) return;
         auto indices = selected_indices();
@@ -1285,8 +1567,9 @@ private:
                     break;
 
                 case AppEvent::Kind::Downloaded:
-                    temp_downloads_.push_back(ev.path);
                     source_ = ev.path;
+                    source_url_ = ev.message;
+                    current_history_id_.clear();
                     SetWindowTextW(lbl_path_, (L"Загружено: " + fs::path(ev.path).filename().wstring()).c_str());
                     set_busy(false, L"Файл загружен, начинаю анализ…");
                     analyze();
@@ -1298,8 +1581,14 @@ private:
                     std::wstring info_str = std::to_wstring(ev.video_info.width) + L"×" +
                                             std::to_wstring(ev.video_info.height) + L" · " +
                                             clipforge::format_time(duration_) +
-                                            L" · найдено смен сцен: " + std::to_wstring(ev.scene_count);
+                                            L" · найдено моментов: " + std::to_wstring(clips_.size());
                     SetWindowTextW(lbl_source_info_, info_str.c_str());
+                    std::wstring title = source_url_.empty()
+                        ? fs::path(source_).filename().wstring()
+                        : source_url_;
+                    current_history_id_ = clipforge::upsert_history_entry(
+                        title, source_, source_url_, info_str, duration_);
+                    clipforge::save_history_clips(current_history_id_, clips_);
                     refresh_table();
                     if (clips_.empty()) {
                         SetWindowTextW(edit_start_, L"00:00");
@@ -1534,6 +1823,7 @@ private:
                 int id = LOWORD(wparam);
                 if (HIWORD(wparam) == BN_CLICKED) {
                     switch (id) {
+                        case ID_HISTORY_BTN: open_history_dialog(); break;
                         case ID_CHOOSE_FILE_BTN: choose_file(); break;
                         case ID_QUALITY_BTN:
                             max_height_ = (max_height_ == 720) ? 1080 : 720;
